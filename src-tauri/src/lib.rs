@@ -1466,9 +1466,17 @@ fn apply_fullscreen_visibility(
         // Ignore stale queued transitions after a rapid foreground or settings change.
         let desired = FULLSCREEN_AVOID.load(std::sync::atomic::Ordering::SeqCst)
             && FULLSCREEN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
-        if desired == hidden_by_fs && set_island_alpha_hidden(&target, desired) {
+        if desired != hidden_by_fs {
+            return;
+        }
+        if set_island_alpha_hidden(&target, desired) {
             ISLAND_HIDDEN_BY_FS.store(desired, std::sync::atomic::Ordering::SeqCst);
             FULLSCREEN_VISIBILITY_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
+            if !desired {
+                // Exclusive-fullscreen games often leave the island under
+                // other topmost windows even after the alpha is restored.
+                let _ = raise_island(&target);
+            }
         }
     });
     let _ = tauri::Emitter::emit_to(
@@ -1507,29 +1515,49 @@ fn set_island_alpha_hidden(window: &tauri::WebviewWindow, hidden: bool) -> bool 
         if SetLayeredWindowAttributes(hwnd.0, 0, if hidden { 0 } else { 255 }, LWA_ALPHA) == 0 {
             return false;
         }
-        let region = if hidden {
-            CreateRectRgn(0, 0, 0, 0)
-        } else {
-            match *ISLAND_HIT_RECT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-            {
-                Some((left, top, right, bottom)) => CreateRectRgn(left, top, right, bottom),
-                None => std::ptr::null_mut(),
+        if hidden {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if region.is_null() {
+                return false;
             }
-        };
-        if region.is_null() && !hidden {
-            // No stored region: clearing the region matches the startup
-            // state, and the next bounds report tightens it again.
-            return SetWindowRgn(hwnd.0, std::ptr::null_mut(), 1) != 0;
-        } else if region.is_null() {
-            return false;
-        } else if SetWindowRgn(hwnd.0, region, 1) == 0 {
-            DeleteObject(region);
-            return false;
+            if SetWindowRgn(hwnd.0, region, 1) == 0 {
+                DeleteObject(region);
+                return false;
+            }
+            return true;
         }
+        // Unhide: alpha is already 255. A failed region restore must not
+        // leave the emptied (0,0,0,0) region in place — that paints nothing
+        // even at full opacity. Fall back to a cleared region (startup
+        // state) so the capsule stays visible until the next bounds report.
+        let stored = *ISLAND_HIT_RECT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((left, top, right, bottom)) = stored {
+            // Gaming can change resolution/DPI; a stale rect outside the
+            // current window would clip the capsule to nothing.
+            let (max_w, max_h) = match window.outer_size() {
+                Ok(size) => (size.width as i32, size.height as i32),
+                Err(_) => (0, 0),
+            };
+            if max_w > 0 && max_h > 0 {
+                let left = left.clamp(0, max_w - 1);
+                let top = top.clamp(0, max_h - 1);
+                let right = right.clamp(left + 1, max_w);
+                let bottom = bottom.clamp(top + 1, max_h);
+                if left < right && top < bottom {
+                    let region = CreateRectRgn(left, top, right, bottom);
+                    if !region.is_null() && SetWindowRgn(hwnd.0, region, 1) != 0 {
+                        return true;
+                    }
+                    if !region.is_null() {
+                        DeleteObject(region);
+                    }
+                }
+            }
+        }
+        SetWindowRgn(hwnd.0, std::ptr::null_mut(), 1) != 0
     }
-    true
 }
 
 /// Explorer can promote the taskbar above other topmost windows when another
