@@ -75,7 +75,6 @@ const MAX_IDLE_WIDTH = 338;
  * width a single step reclaims (~20px: gaps, font and padding), so a level
  * that genuinely prevents clipping never oscillates on and off.
  */
-const FIT_RELAX_SLACK_PX = 40;
 const demoMusic = [
   { title: "Midnight Drive", artist: "Nova Lane" },
   { title: "晚风漫游", artist: "Luna" },
@@ -136,6 +135,7 @@ export function IdleWidgets({
   const [overId, setOverId] = useState<IdleWidgetId | null>(null);
   const [fitLevel, setFitLevel] = useState(0);
   const fitLevelRef = useRef(0);
+  const fitInputs = useRef("");
   const stopDrag = useRef<(() => void) | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => () => stopDrag.current?.(), []);
@@ -163,6 +163,15 @@ export function IdleWidgets({
     ? 720
     : Math.min(MAX_IDLE_WIDTH, 398 - reservedWidth);
   useLayoutEffect(() => {
+    const inputs = `${widgetKey}:${widthCap}:${appearance.idleStyle}`;
+    if (fitInputs.current !== inputs) {
+      fitInputs.current = inputs;
+      if (fitLevelRef.current !== 0) {
+        fitLevelRef.current = 0;
+        setFitLevel(0);
+        return;
+      }
+    }
     const element = rootRef.current;
     if (!element) return;
     const style = getComputedStyle(element);
@@ -182,17 +191,6 @@ export function IdleWidgets({
     // tail once a value gets longer, so compact before that can happen.
     if (content + padding > widthCap + 0.5 && fitLevelRef.current < 2) {
       fitLevelRef.current += 1;
-      setFitLevel(fitLevelRef.current);
-    } else if (
-      fitLevelRef.current > 0 &&
-      content + padding <= widthCap - FIT_RELAX_SLACK_PX
-    ) {
-      // A compact level can also go stale: the very first boot measure trips
-      // while widgets are still appearing one by one, and change widgets or
-      // shorter values leave slack later. Compaction only exists to avoid
-      // clipping, so relax one step per pass when there is clearly room;
-      // without this the capsule stays squeezed until it is remounted.
-      fitLevelRef.current -= 1;
       setFitLevel(fitLevelRef.current);
     }
   }, [

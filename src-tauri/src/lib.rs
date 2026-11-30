@@ -1148,6 +1148,45 @@ fn reset_island_position(
 /// Runtime layout mode; the saved preference is owned by appearance settings.
 static TASKBAR_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[tauri::command]
+fn island_diagnostic(window: tauri::WebviewWindow, event: String, detail: String) {
+    use std::io::Write;
+    if window.label() != "island"
+        || !matches!(
+            event.as_str(),
+            "startup" | "mounted" | "render_error" | "js_error" | "promise_error"
+        )
+    {
+        return;
+    }
+    let Ok(dir) = window.app_handle().path().app_log_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("island-diagnostic.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        return;
+    }
+    let detail: String = detail
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "_.,:- ".contains(*c))
+        .take(300)
+        .collect();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = writeln!(file, "{time} {event} {detail}");
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn taskbar_bounds(window: &tauri::WebviewWindow) -> Result<(i32, i32, i32, i32), String> {
     use windows_sys::Win32::UI::Shell::{
@@ -1530,16 +1569,25 @@ fn set_island_alpha_hidden(window: &tauri::WebviewWindow, hidden: bool) -> bool 
         // leave the emptied (0,0,0,0) region in place — that paints nothing
         // even at full opacity. Fall back to a cleared region (startup
         // state) so the capsule stays visible until the next bounds report.
-        let stored = *ISLAND_HIT_RECT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A background bounds update can hold this lock while SetWindowRgn
+        // waits for the window thread. Never block that thread on the lock.
+        let stored = match ISLAND_HIT_RECT.try_lock() {
+            Ok(rect) => *rect,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(error)) => *error.into_inner(),
+        };
         if let Some((left, top, right, bottom)) = stored {
             // Gaming can change resolution/DPI; a stale rect outside the
             // current window would clip the capsule to nothing.
-            let (max_w, max_h) = match window.outer_size() {
-                Ok(size) => (size.width as i32, size.height as i32),
-                Err(_) => (0, 0),
-            };
+            let mut bounds = windows_sys::Win32::Foundation::RECT::default();
+            let (max_w, max_h) =
+                if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd.0, &mut bounds)
+                    != 0
+                {
+                    (bounds.right - bounds.left, bounds.bottom - bounds.top)
+                } else {
+                    (0, 0)
+                };
             if max_w > 0 && max_h > 0 {
                 let left = left.clamp(0, max_w - 1);
                 let top = top.clamp(0, max_h - 1);
@@ -1816,6 +1864,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            island_diagnostic,
             open_settings,
             show_settings_window,
             reveal_settings_window,

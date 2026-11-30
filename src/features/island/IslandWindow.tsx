@@ -92,6 +92,12 @@ const MESSAGE_SOURCE_LABELS: Record<"wechat" | "qq", string> = {
 const IDLE_PANEL_MAX_WIDTH = 400;
 
 export function IslandWindow() {
+  useEffect(() => {
+    if (isTauri())
+      void invoke("island_diagnostic", { event: "mounted", detail: "" }).catch(
+        () => {},
+      );
+  }, []);
   const ai = useAiQuota();
   const reloadAiQuota = ai.reload;
   const pinnedAi = ai.accounts.find((account) => account.pinned);
