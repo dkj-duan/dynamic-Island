@@ -28,6 +28,7 @@ import {
   type PomodoroIdleView,
 } from "../../domain/settings";
 import { IslandMascot } from "../island/IslandMascot";
+import { IslandPreview } from "../island/IslandPreview";
 import {
   IDLE_WIDGET_MODES,
   type IdleWidgetMode,
@@ -134,7 +135,22 @@ export function AppearancePage({
           </Space>
         }
       >
-        <div className="preview-stage">{preview}</div>
+        <div className="preview-stage">
+          {visibleSection === "widgets" ? (
+            <IslandPreview
+              appearance={appearance}
+              quota={{
+                provider: "codex-local",
+                items: [
+                  { label: "5 小时", value: "72%" },
+                  { label: "每周", value: "48%" },
+                ],
+              }}
+            />
+          ) : (
+            preview
+          )}
+        </div>
       </Section>
 
       <div className="appearance-section-switch">
