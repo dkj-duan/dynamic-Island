@@ -1,15 +1,12 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import App from "./App";
-import { IslandPeekWindow } from "./features/island/IslandPeekWindow";
-import { IslandWindow } from "./features/island/IslandWindow";
-import { watchDisplayTier } from "./services/display";
-
-// Applies <html data-large-display> now and on resolution or DPI changes.
-watchDisplayTier();
+import { applyDisplayTier } from "./services/display";
+import "./styles/base.css";
 
 const surface = new URLSearchParams(window.location.search).get("window");
+// Settings and island start watching resolution and DPI changes after mount.
+if (surface !== "peek") applyDisplayTier();
 function diagnostic(event: string, error?: unknown) {
   if (surface !== "island" || !isTauri()) return;
   const e = error instanceof Error ? error : undefined;
@@ -26,7 +23,9 @@ function diagnostic(event: string, error?: unknown) {
       : "unknown";
   const positions =
     e?.stack
-      ?.match(/(?:index-[a-zA-Z0-9_-]+\.js|IslandWindow\.tsx):\d+:\d+/g)
+      ?.match(
+        /(?:(?:index|IslandWindow)-[a-zA-Z0-9_-]+\.js|IslandWindow\.tsx):\d+:\d+/g,
+      )
       ?.slice(0, 4)
       .join(",") ?? "";
   void invoke("island_diagnostic", {
@@ -62,16 +61,31 @@ if (surface === "island" || surface === "peek") {
   document.documentElement.classList.add("island-window");
 }
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    {surface === "peek" ? (
-      <IslandPeekWindow />
-    ) : surface === "island" ? (
+async function loadSurface() {
+  if (surface === "peek") {
+    const { IslandPeekWindow } =
+      await import("./features/island/IslandPeekWindow");
+    return <IslandPeekWindow />;
+  }
+  if (surface === "island") {
+    const { IslandWindow } = await import("./features/island/IslandWindow");
+    return (
       <IslandErrorBoundary>
         <IslandWindow />
       </IslandErrorBoundary>
-    ) : (
-      <App />
-    )}
-  </React.StrictMode>,
-);
+    );
+  }
+  const { default: App } = await import("./App");
+  return <App />;
+}
+
+void loadSurface()
+  .then((content) => {
+    ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+      <React.StrictMode>{content}</React.StrictMode>,
+    );
+  })
+  .catch((error: unknown) => {
+    diagnostic("promise_error", error);
+    console.error(error);
+  });

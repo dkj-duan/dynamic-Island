@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PeekMascot, type PeekAppearance } from "./PeekMascot";
+import "../../styles/peek.css";
 
 type PeekView = PeekAppearance & { side: "left" | "right" | null };
 

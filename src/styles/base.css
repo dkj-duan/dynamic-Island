@@ -27,9 +27,13 @@ html {
 }
 
 html.island-window,
-html.island-window body {
-  overflow: hidden;
+html.island-window body,
+html.island-window #root {
   background: transparent;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 
 body {

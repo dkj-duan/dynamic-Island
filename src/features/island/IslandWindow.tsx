@@ -35,7 +35,10 @@ import {
   shouldShowNotificationFlash,
 } from "../../domain/systemNotices";
 import { timerProgress } from "../../domain/timer";
-import "../../styles/index.css";
+import "../../styles/water.css";
+import "../../styles/sedentary.css";
+import "../../styles/island.css";
+import "../../styles/large-display.css";
 import {
   alertKindFor,
   alertTokenFor,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { lyricAt, parseLyrics } from "../../domain/lyrics";
 import { t } from "../../services/i18n";
@@ -53,11 +53,12 @@ export function useIslandMedia() {
       active = false;
     };
   }, [media?.title, media?.artist, media?.durationSeconds]);
+  const shouldTick = !!media?.playing && media.positionSeconds !== null;
   useEffect(() => {
-    if (!media?.playing) return;
+    if (!shouldTick) return;
     const timer = window.setInterval(() => setMediaNow(Date.now()), 250);
     return () => window.clearInterval(timer);
-  }, [media?.playing]);
+  }, [shouldTick]);
   const mediaPosition =
     media?.positionSeconds == null
       ? null
@@ -69,9 +70,13 @@ export function useIslandMedia() {
               : 0),
         );
   const currentLyrics = lyrics?.key === mediaKey ? lyrics : null;
+  const syncedLyrics = useMemo(
+    () => (currentLyrics?.synced ? parseLyrics(currentLyrics.text) : null),
+    [currentLyrics],
+  );
   const currentLyric =
-    currentLyrics?.synced && mediaPosition !== null
-      ? lyricAt(parseLyrics(currentLyrics.text), mediaPosition)
+    syncedLyrics && mediaPosition !== null
+      ? lyricAt(syncedLyrics, mediaPosition)
       : null;
   useEffect(() => {
     if (!mediaKey) return;
@@ -111,8 +116,6 @@ export function useIslandMedia() {
       try {
         const state = await invoke<MediaState | null>("get_media_state");
         if (!active) return;
-        mediaSample.current = Date.now();
-        setMediaNow(mediaSample.current);
         applyMediaState(state);
         mediaMisses.current = state?.title ? 0 : mediaMisses.current + 1;
       } catch (error) {
@@ -133,6 +136,10 @@ export function useIslandMedia() {
   function applyMediaState(state: MediaState | null) {
     const next = state?.title ? state : null;
     if (next) {
+      if (next.playing && next.positionSeconds !== null) {
+        mediaSample.current = Date.now();
+        setMediaNow(mediaSample.current);
+      }
       lastMedia.current = next;
       mediaMissingSince.current = null;
       setMedia(next);
@@ -155,8 +162,6 @@ export function useIslandMedia() {
   async function refreshMedia() {
     try {
       const state = await invoke<MediaState | null>("get_media_state");
-      mediaSample.current = Date.now();
-      setMediaNow(mediaSample.current);
       applyMediaState(state);
     } catch {
       /* the 2s poll retries */
@@ -193,8 +198,6 @@ export function useIslandMedia() {
       if (!applied) throw new Error("Seek unsupported");
       setMediaError("");
       const state = await invoke<MediaState | null>("get_media_state");
-      mediaSample.current = Date.now();
-      setMediaNow(mediaSample.current);
       applyMediaState(state);
     } catch {
       setMediaError(t("当前播放器暂不支持调整进度"));
