@@ -103,6 +103,7 @@
 | `autostart-changed`                                                               | Rust → 设置     | 自启动状态变化         |
 | `system-notice-preview`                                                           | 设置 → 灵动岛   | 演示系统提示           |
 | `island-lyrics-changed`                                                           | 灵动岛 → 设置   | 岛上歌词开关           |
+| `update-download-progress`                                                        | Rust → 设置     | 更新安装包下载进度     |
 
 ## 命令面
 
@@ -120,7 +121,8 @@ Tauri 命令按模块注册，主要包括：
 
 ## 安全与隐私边界
 
-- 外部数据（网络响应、IMAP 邮件、本机服务输出）先校验再使用；限制重定向、响应大小与超时；WebView 启用最小权限 CSP，目录选择权限（`dialog:allow-open`）仅授予 `main` 设置窗口。
+- 外部数据（网络响应、IMAP 邮件、本机服务输出）先校验再使用；限制重定向、响应大小与超时；WebView 启用最小权限 CSP，文件选择与保存权限（`dialog:allow-open`、`dialog:allow-save`）仅授予 `main` 设置窗口。
+- 共享网络客户端（`http.rs`）复用 TLS/TCP 连接并默认禁止自动重定向；后台线程通过 `background.rs` 条件变量在功能关闭时零空转休眠。
 - 凭据不写入日志、不提交仓库；邮箱授权码只进凭据管理器，AI 密钥只以 DPAPI 密文入库。
 - 所有网络请求发往固定可信域名；Kimi 只访问 `127.0.0.1`。详细清单见 README「数据与隐私」。
 - 应用不包含遥测与后台静默更新检查；版本更新仅在用户于「设置 → 关于」手动点击检查时访问 GitHub Releases。

@@ -38,8 +38,9 @@ Tauri 2 · Rust · React 19 · TypeScript · WebView2 · [MIT License](LICENSE)
 - 侧栏搜索：支持中英文关键词快速定位对应设置页。
 - 番茄钟 / 喝水 / 久坐提醒：主视觉卡片、可配置参数与近 30 天统计图表。
 - 倒计时：每天的目标时间、固定时长或指定日期，可启用一条显示在空闲胶囊。
-- 系统状态：音量、亮度、电源、蓝牙提示，以及输出/输入音频设备切换。
-- 邮箱可编辑并测试连接，AI 账户可编辑、设为常驻或取消常驻。
+- 系统状态：音量、亮度、电源、蓝牙、麦克风占用/静音与 CPU/内存/网速实时面板，5 类状态提醒按项开关，以及输出/输入音频设备切换。
+- 邮箱可编辑并测试连接，AI 账户支持 Codex、Antigravity、Kimi、DeepSeek、MiniMax、OpenRouter，可编辑、设为常驻或取消常驻。
+- 数据与存储 / 关于：支持打开数据目录、脱敏配置 JSON 导入导出、诊断信息导出、恢复默认设置，以及手动检查更新并下载启动安装程序。
 
 ## 截图
 
@@ -230,12 +231,12 @@ npm run check   # prettier + eslint + vitest + tsc + vite build
 ### 项目结构
 
 ```
-src/features   两套窗口（island / main）的界面与交互
-src/domain     纯业务逻辑（番茄钟、喝水、额度、显示优先级……）
-src/services   Tauri 命令封装、存储与显示适配
-src/styles     设计 token、灵动岛与设置页样式
-src-tauri/src  Rust：窗口、系统状态、音频、媒体、歌词、IMAP、AI 额度、SQLite
-docs/          架构、开发与路线图文档
+src/features   三套窗口（main / island / peek）的界面与交互
+src/domain     纯业务逻辑（番茄钟、喝水、久坐、倒计时、性能、额度、显示优先级……）
+src/services   Tauri 命令封装、仓库、Web Audio 合成、显示适配与 i18n
+src/styles     设计 token、灵动岛与一屏设置页样式
+src-tauri/src  Rust：窗口、系统状态、性能、音频、媒体、歌词、IMAP、AI 额度、更新、SQLite
+docs/          架构、开发、发布与路线图文档
 ```
 
 ### 提交前检查

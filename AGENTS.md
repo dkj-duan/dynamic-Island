@@ -2,7 +2,7 @@
 
 ## 项目与工作方式
 
-- 这是 Windows 桌面灵动岛应用：Tauri 2 / Rust、React / TypeScript / Vite，Windows 界面由 WebView2 渲染。设置窗口 `main` 与顶部透明窗口 `island` 共用前端入口 `src/main.tsx`，按窗口 URL 选择组件。
+- 这是 Windows 桌面灵动岛应用：Tauri 2 / Rust、React / TypeScript / Vite，Windows 界面由 WebView2 渲染。设置窗口 `main`、顶部透明窗口 `island` 与外置伙伴窗口 `peek` 共用前端入口 `src/main.tsx`，按窗口 URL 按需加载组件（`island` 与 `peek` 不引入 Ant Design）。
 - 先检查 `git status` 和现有实现；保留用户及其他工作的未提交改动，不要用重置或覆盖清理工作区。临时诊断代码和日志可能属于其他工作，确认来源后再处理。
 - UI 与功能分别放在 `src/features`，纯业务逻辑放在 `src/domain`，Windows 能力与存储放在 `src-tauri/src`。前端通过 Tauri 命令和事件访问平台能力。
 - 架构、已有功能和质量要求参见 `README.md`、`docs/architecture.md` 和 `docs/development.md`。文档可能滞后于代码；以实际实现为准，必要时同步文档。
@@ -34,5 +34,5 @@
 - 设置、邮箱配置、游标和 AI 账户存于 SQLite；邮箱授权码使用 Windows 凭据管理器，AI 密钥使用当前 Windows 用户的 DPAPI 加密后入库。不得提交、输出或记录真实密钥、令牌、邮件正文、验证码、账号日志或用户隐私。
 - 数据库结构或设置格式变更必须提供版本迁移、旧数据保留及失败测试；不要在读取失败时覆盖、重建用户数据。迁移数据目录应保持原有备份、校验和不覆盖目标文件的保障。
 - AI 额度只显示服务实际返回的值，区分账户货币余额与订阅周期剩余百分比；未知、失败或没有额度不能显示为 100%。金额不能画成虚构比例环。
-- 新增服务前确认接口、认证、限流、错误和数据语义；固定可信目标、限制重定向与响应大小，不要把凭据发送到任意 URL。Codex 使用本机 CLI 的 App Server；不要假设桌面启动时的 `PATH` 包含 CLI 安装目录，也不要让用户必须一直打开 Codex 窗口。
-- 涉及外部项目代码或图标时，遵守其许可证并保留归属说明；现有第三方声明见 `src-tauri/DAOZAI-LICENSE.txt` 与 `src/assets/ai/ATTRIBUTION.txt`。
+- 新增服务前确认接口、认证、限流、错误和数据语义；固定可信目标、限制重定向与响应大小，不要把凭据发送到任意 URL。Codex 使用本机 CLI 的 App Server，Antigravity 使用本机 `agy usage --json`；不要假设桌面启动时的 `PATH` 包含 CLI 安装目录，并避免相对路径 CWD 劫持。
+- 涉及外部项目代码或图标时，遵守其许可证并保留归属说明；现有第三方声明见 `src-tauri/DAOZAI-LICENSE.txt`、`src-tauri/WECHAT-NOTIFIER-LICENSE.txt`、`src-tauri/TAURI-NSIS-LICENSE.txt` 与 `src/assets/ai/ATTRIBUTION.txt`。
