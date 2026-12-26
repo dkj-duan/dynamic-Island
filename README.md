@@ -48,15 +48,15 @@ Tauri 2 · Rust · React 19 · TypeScript · WebView2 · [MIT License](LICENSE)
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/island-idle.png" alt="收起：闲时" width="331"><br><sub>收起：闲时组件（时钟 · 喝水 · 番茄 · 额度 · 音乐）</sub></td>
-    <td><img src="docs/screenshots/island-timer.png" alt="展开：计时器" width="348"><br><sub>展开：番茄钟</sub></td>
+    <td><img src="docs/screenshots/island-idle.png" alt="收起：闲时" width="331"><br><sub>收起：闲时组件（时钟 · 喝水 · 番茄 · Antigravity 额度 · 音乐频谱 · 小岛伙伴 · 麦克风隐私灯）</sub></td>
+    <td><img src="docs/screenshots/island-timer.png" alt="展开：计时器" width="348"><br><sub>展开：番茄钟与专注白噪音</sub></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/island-music.png" alt="展开：音乐" width="348"><br><sub>展开：音乐与同步歌词</sub></td>
+    <td><img src="docs/screenshots/island-music.png" alt="展开：音乐" width="348"><br><sub>展开：音乐、封面氛围光与 3 行可点击同步歌词</sub></td>
     <td><img src="docs/screenshots/island-water.png" alt="展开：喝水" width="348"><br><sub>展开：喝水进度与一键记录</sub></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/island-mail.png" alt="展开：邮件" width="348"><br><sub>展开：邮件提醒（暂无新邮件）</sub></td>
+    <td><img src="docs/screenshots/island-mail.png" alt="展开：邮件" width="348"><br><sub>展开：邮件提醒</sub></td>
     <td><img src="docs/screenshots/island-device.png" alt="展开：设备" width="348"><br><sub>展开：输出与输入设备切换</sub></td>
   </tr>
   <tr>
@@ -66,7 +66,7 @@ Tauri 2 · Rust · React 19 · TypeScript · WebView2 · [MIT License](LICENSE)
 </table>
 
 <img src="docs/screenshots/island-ai.png" alt="展开：AI 额度" width="348">
-<br><sub>展开：AI 额度（多账户切换 · 环内百分比 · 重置时间）</sub>
+<br><sub>展开：AI 额度（Antigravity · Codex · DeepSeek 多账户切换与同心双圆环）</sub>
 
 ### 设置窗口
 
@@ -80,6 +80,8 @@ Tauri 2 · Rust · React 19 · TypeScript · WebView2 · [MIT License](LICENSE)
 <img src="docs/screenshots/settings-pomodoro.png" alt="设置：番茄钟" width="900">
 
 <img src="docs/screenshots/settings-water.png" alt="设置：喝水" width="900">
+
+<img src="docs/screenshots/settings-sedentary.png" alt="设置：久坐提醒" width="900">
 
 <img src="docs/screenshots/settings-ai.png" alt="设置：AI 额度" width="900">
 
