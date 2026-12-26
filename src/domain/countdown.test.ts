@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  COUNTDOWN_VERSION,
+  dateRemainingDays,
+  formatDateCountdown,
   formatCountdown,
   formatDurationSeconds,
   idleCountdownView,
@@ -28,7 +31,26 @@ describe("countdown settings", () => {
       islandId: "off-work",
     });
     expect(parsed.items).toHaveLength(2);
+    expect(parsed.version).toBe(2);
+    expect(parsed.items.map((item) => item.targetDate)).toEqual([null, null]);
+    expect(parseCountdowns(parsed)).toEqual(parsed);
     expect(parsed.islandId).toBe("off-work");
+  });
+
+  it("matches native ID limits and migrates an omitted v1 selection", () => {
+    const item = {
+      id: "tea",
+      label: "Tea",
+      kind: "duration",
+      durationSeconds: 30,
+    };
+    const legacy = { version: 1, items: [item] };
+    expect(parseCountdowns(legacy).islandId).toBeNull();
+    for (const id of [" tea", " ", "茶".repeat(22)]) {
+      expect(() =>
+        parseCountdowns({ ...legacy, items: [{ ...item, id }] }),
+      ).toThrow();
+    }
   });
 
   it("rejects malformed entries", () => {
@@ -74,6 +96,7 @@ describe("countdown settings", () => {
       kind: "target" as const,
       targetTime: "18:00",
       durationSeconds: null,
+      targetDate: null,
     };
     const now = new Date(2026, 10, 5, 17, 30).getTime();
     expect(targetRemainingMilliseconds(item, now)).toBe(30 * 60_000);
@@ -96,6 +119,7 @@ describe("countdown settings", () => {
       kind: "target" as const,
       targetTime: "18:00",
       durationSeconds: null,
+      targetDate: null,
     };
     const duration = {
       id: "tea",
@@ -103,6 +127,7 @@ describe("countdown settings", () => {
       kind: "duration" as const,
       targetTime: null,
       durationSeconds: 300,
+      targetDate: null,
     };
 
     it("ticks a target countdown and flags when the time has passed", () => {
@@ -186,5 +211,104 @@ describe("countdown settings", () => {
         ),
       ).toBeNull();
     });
+  });
+});
+
+describe("date countdowns", () => {
+  const item = {
+    id: "trip",
+    label: "旅行",
+    kind: "date" as const,
+    targetDate: "2028-02-29",
+    targetTime: null,
+    durationSeconds: null,
+  };
+  const record = {
+    version: COUNTDOWN_VERSION,
+    items: [item],
+    islandId: item.id,
+  };
+
+  it("accepts real leap days in v2 only", () => {
+    expect(parseCountdowns(record)).toEqual(record);
+    expect(() => parseCountdowns({ ...record, version: 1 })).toThrow();
+    expect(() => parseCountdowns({ ...record, version: 3 })).toThrow();
+    expect(
+      dateRemainingDays("2000-02-29", new Date(2000, 1, 28).getTime()),
+    ).toBe(1);
+  });
+
+  it.each([
+    "2026-02-29",
+    "2026-04-31",
+    "1900-02-29",
+    "0000-01-01",
+    "2026-00-01",
+    "2026-12-00",
+    "2026-2-01",
+    "2026-02-01T00:00:00Z",
+    "",
+    null,
+    undefined,
+    7,
+  ])("rejects invalid day %s", (targetDate) => {
+    expect(() =>
+      parseCountdowns({ ...record, items: [{ ...item, targetDate }] }),
+    ).toThrow();
+  });
+
+  it("rejects mixed fields and requires dates only for date items", () => {
+    for (const extra of [
+      { targetTime: "09:00" },
+      { durationSeconds: 2 },
+      { kind: "target", targetTime: "09:00" },
+      { kind: "duration", durationSeconds: 2 },
+    ])
+      expect(() =>
+        parseCountdowns({ ...record, items: [{ ...item, ...extra }] }),
+      ).toThrow();
+  });
+
+  it("counts local dates across midnight, year boundaries and DST changes", () => {
+    expect(
+      dateRemainingDays("2027-01-01", new Date(2026, 11, 31, 23, 59).getTime()),
+    ).toBe(1);
+    expect(
+      dateRemainingDays("2026-03-09", new Date(2026, 2, 7, 23).getTime()),
+    ).toBe(2);
+    expect(
+      dateRemainingDays("2026-11-02", new Date(2026, 9, 31, 1).getTime()),
+    ).toBe(2);
+    expect(
+      dateRemainingDays("2028-03-01", new Date(2028, 1, 28).getTime()),
+    ).toBe(2);
+  });
+
+  it.each([
+    [28, 1],
+    [29, 0],
+    [30, -1],
+  ])(
+    "shows the signed day difference independently of any timer at February day %i",
+    (day, daysLeft) => {
+      const now = new Date(2028, 1, day, 23, 59).getTime();
+      expect(
+        idleCountdownView(item, "focus", null, { status: "idle" }, now),
+      ).toEqual({
+        label: item.label,
+        daysLeft,
+        reached: daysLeft <= 0,
+        remainingMs: daysLeft > 0 ? 60_000 : 0,
+      });
+    },
+  );
+
+  it("uses compact localized labels", () => {
+    expect(
+      [12, 0, -3].map((days) => formatDateCountdown(days, "zh-CN")),
+    ).toEqual(["12天", "今天", "已过"]);
+    expect(
+      [12, 0, -3].map((days) => formatDateCountdown(days, "en-US")),
+    ).toEqual(["12d", "Today", "Past"]);
   });
 });

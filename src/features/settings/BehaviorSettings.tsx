@@ -1,4 +1,5 @@
 import {
+  Alert,
   App,
   Button,
   InputNumber,
@@ -6,15 +7,32 @@ import {
   Segmented,
   Space,
   Switch,
+  Tooltip,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { ReloadOutlined } from "@ant-design/icons";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AppearanceSettings, HotkeySetting } from "../../domain/settings";
 import { Section, SettingRow } from "./ui/Section";
 import { IslandPreview } from "../island/IslandPreview";
 import { t } from "../../services/i18n";
+
+type MonitorInfo = {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+};
 
 /** Maps a captured key to the normalized form Rust parses, or null to wait. */
 function capturedKey(event: KeyboardEvent): string | null {
@@ -47,11 +65,15 @@ function formatHotkey(setting: HotkeySetting): string {
   return `${setting.combo}${setting.double ? t("（双击）") : ""}`;
 }
 
-const hotkeyTitles: Record<string, string> = {
-  focus: t("开始 / 暂停专注"),
-  water: t("记一杯水"),
-  island: t("展开 / 收起灵动岛"),
-};
+// Windows registers the combination itself, irrespective of double press.
+function normalizedCombo(combo: string) {
+  return combo
+    .toLowerCase()
+    .split("+")
+    .map((part) => part.trim())
+    .sort()
+    .join("+");
+}
 
 function HotkeyRow({
   title,
@@ -138,11 +160,13 @@ function HotkeyRow({
   }, []);
   return (
     <SettingRow title={title}>
-      <Space size={8}>
+      <div className="hotkey-controls">
         {recording ? (
           <Button
             size="small"
             type="primary"
+            key="recording"
+            className="hotkey-recording"
             autoFocus
             onKeyDown={handleKeyDown}
             onBlur={stopRecording}
@@ -154,19 +178,41 @@ function HotkeyRow({
         ) : (
           <Button
             size="small"
+            className="hotkey-recorder"
+            aria-label={setting ? `${title} · ${formatHotkey(setting)}` : title}
             disabled={disabled || !setting}
             onClick={() => setRecording(true)}
           >
-            {setting ? formatHotkey(setting) : t("已关闭")}
+            {setting ? <kbd>{setting.combo}</kbd> : t("已关闭")}
           </Button>
         )}
+        <Tooltip title={t("双击")}>
+          <Button
+            size="small"
+            className="hotkey-double"
+            aria-pressed={!!setting?.double}
+            aria-label={`${title} · ${t("双击")}`}
+            disabled={
+              disabled ||
+              !setting ||
+              recording ||
+              /^(Ctrl|Shift|Alt)$/i.test(setting.combo)
+            }
+            onClick={() =>
+              setting && onChange({ ...setting, double: !setting.double })
+            }
+          >
+            2×
+          </Button>
+        </Tooltip>
         <Switch
+          aria-label={title}
           size="small"
           disabled={disabled}
           checked={!!setting}
           onChange={(checked) => onChange(checked ? fallback : null)}
         />
-      </Space>
+      </div>
     </SettingRow>
   );
 }
@@ -180,6 +226,108 @@ export function BehaviorSettings({
   onAppearanceChange: (value: AppearanceSettings) => void;
   canEdit: boolean;
 }) {
+  const [collapseDraft, setCollapseDraft] = useState<
+    number | null | undefined
+  >();
+  const hotkeyTitles = {
+    focus: t("开始 / 暂停专注"),
+    water: t("记一杯水"),
+    island: t("展开 / 收起灵动岛"),
+    micMute: t("麦克风静音"),
+    dnd: t("勿扰模式"),
+  };
+
+  const hotkeys = {
+    focus: "hotkeyFocus",
+    water: "hotkeyWater",
+    island: "hotkeyIsland",
+    micMute: "hotkeyMicMute",
+    dnd: "hotkeyDnd",
+  } as const;
+  type Action = keyof typeof hotkeys;
+
+  const { message } = App.useApp();
+  const desktop = isTauri();
+
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [monitorsLoading, setMonitorsLoading] = useState(false);
+  const [monitorBusy, setMonitorBusy] = useState(false);
+
+  const loadMonitors = useCallback(async () => {
+    if (!desktop) return;
+    setMonitorsLoading(true);
+    try {
+      const list = await invoke<MonitorInfo[]>("list_monitors");
+      setMonitors(list ?? []);
+    } catch {
+      message.error(t("无法读取显示器列表"));
+    } finally {
+      setMonitorsLoading(false);
+    }
+  }, [desktop, message]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    void invoke<MonitorInfo[]>("list_monitors")
+      .then((list) => {
+        if (active) setMonitors(list ?? []);
+      })
+      .catch(() => {
+        if (active) message.error(t("无法读取显示器列表"));
+      });
+    return () => {
+      active = false;
+    };
+  }, [desktop, message]);
+
+  const currentAppearance = useRef(appearance);
+  useEffect(() => {
+    currentAppearance.current = appearance;
+  }, [appearance]);
+  async function selectMonitor(value: string) {
+    const monitorId = value || null;
+    if (!desktop) {
+      onAppearanceChange({ ...appearance, targetMonitorId: monitorId });
+      return;
+    }
+    setMonitorBusy(true);
+    try {
+      await invoke("set_island_monitor", { monitorId });
+      onAppearanceChange({
+        ...currentAppearance.current,
+        targetMonitorId: monitorId,
+      });
+    } catch {
+      message.error(t("切换显示器失败"));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  function changeHotkey(action: Action, next: HotkeySetting | null) {
+    if (next) {
+      const conflict = (Object.keys(hotkeys) as Action[]).find((other) => {
+        const current = appearance[hotkeys[other]];
+        return (
+          other !== action &&
+          current &&
+          normalizedCombo(current.combo) === normalizedCombo(next.combo)
+        );
+      });
+      if (conflict) {
+        message.error(
+          t("快捷键已被占用，请选择其他组合。") +
+            " (" +
+            hotkeyTitles[conflict] +
+            ")",
+        );
+        return;
+      }
+    }
+    onAppearanceChange({ ...appearance, [hotkeys[action]]: next });
+  }
+
   const [positionReset, setPositionReset] = useState(false);
   const [customCollapse, setCustomCollapse] = useState(
     () => !collapsePresets.includes(appearance.autoCollapseSeconds),
@@ -190,19 +338,21 @@ export function BehaviorSettings({
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [hotkeyFailures, setHotkeyFailures] = useState<
-    { action: string; combo: string }[]
+    { action: Action; combo: string }[]
   >([]);
-  const { message } = App.useApp();
+
   // Applying here too shows which combos another program already holds; the
   // island applies the same configuration for its own runtime.
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!desktop) return;
     let active = true;
-    void invoke<{ action: string; combo: string }[]>("apply_hotkeys", {
+    void invoke<{ action: Action; combo: string }[]>("apply_hotkeys", {
       config: {
         focus: appearance.hotkeyFocus,
         water: appearance.hotkeyWater,
         island: appearance.hotkeyIsland,
+        micMute: appearance.hotkeyMicMute,
+        dnd: appearance.hotkeyDnd,
       },
     })
       .then((failures) => {
@@ -214,9 +364,16 @@ export function BehaviorSettings({
     return () => {
       active = false;
     };
-  }, [appearance.hotkeyFocus, appearance.hotkeyWater, appearance.hotkeyIsland]);
+  }, [
+    desktop,
+    appearance.hotkeyFocus,
+    appearance.hotkeyWater,
+    appearance.hotkeyIsland,
+    appearance.hotkeyMicMute,
+    appearance.hotkeyDnd,
+  ]);
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!desktop) return;
     let active = true;
     void invoke<boolean>("get_autostart")
       .then((value) => {
@@ -228,10 +385,10 @@ export function BehaviorSettings({
     return () => {
       active = false;
     };
-  }, []);
+  }, [desktop]);
   // The tray menu has its own toggle; keep this switch in step with it.
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!desktop) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void listen<boolean>("autostart-changed", ({ payload }) => {
@@ -246,7 +403,7 @@ export function BehaviorSettings({
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [desktop]);
   async function toggleAutostart(enabled: boolean) {
     setAutostartBusy(true);
     try {
@@ -262,6 +419,28 @@ export function BehaviorSettings({
       setAutostartBusy(false);
     }
   }
+
+  function toggleDnd(enabled: boolean) {
+    onAppearanceChange({ ...appearance, dndEnabled: enabled });
+  }
+
+  const monitorOptions = [
+    { value: "", label: t("跟随主屏") },
+    ...monitors.map((item) => ({
+      value: item.id,
+      label: `${item.name}${item.isPrimary ? ` (${t("主显示器")})` : ""} · ${item.width}×${item.height} (${Math.round(item.scaleFactor * 100)}%)`,
+    })),
+  ];
+  if (
+    appearance.targetMonitorId &&
+    !monitors.some((item) => item.id === appearance.targetMonitorId)
+  ) {
+    monitorOptions.push({
+      value: appearance.targetMonitorId,
+      label: appearance.targetMonitorId,
+    });
+  }
+
   return (
     <div
       className="antd-stack behavior-layout"
@@ -291,6 +470,28 @@ export function BehaviorSettings({
             onChange={(checked) =>
               onAppearanceChange({ ...appearance, fullscreenAvoid: checked })
             }
+          />
+        </SettingRow>
+        <SettingRow
+          title={t("滚轮调节音量")}
+          description={t("在胶囊上滚动鼠标滚轮调节系统音量。")}
+        >
+          <Switch
+            checked={appearance.scrollVolumeEnabled}
+            disabled={!canEdit}
+            onChange={(checked) =>
+              onAppearanceChange({
+                ...appearance,
+                scrollVolumeEnabled: checked,
+              })
+            }
+          />
+        </SettingRow>
+        <SettingRow title={t("勿扰模式")}>
+          <Switch
+            checked={appearance.dndEnabled}
+            disabled={!canEdit}
+            onChange={toggleDnd}
           />
         </SettingRow>
         <SettingRow title={t("鼠标离开后自动收起")}>
@@ -325,21 +526,25 @@ export function BehaviorSettings({
             />
             {showCustomCollapse && (
               <InputNumber
-                key={appearance.autoCollapseSeconds}
                 aria-label={t("自定义收起时长（秒）")}
                 min={0}
                 max={60}
                 step={0.1}
                 precision={1}
-                defaultValue={appearance.autoCollapseSeconds}
+                value={
+                  collapseDraft === undefined
+                    ? appearance.autoCollapseSeconds
+                    : collapseDraft
+                }
+                onChange={setCollapseDraft}
                 disabled={!canEdit}
                 onBlur={(event) => {
                   const input = event.currentTarget.value.trim();
-                  const collapseDraft = Number(input);
-                  if (!input || !Number.isFinite(collapseDraft)) return;
+                  setCollapseDraft(undefined);
+                  const parsed = Number(input);
+                  if (!input || !Number.isFinite(parsed)) return;
                   const seconds =
-                    Math.round(Math.max(0, Math.min(60, collapseDraft)) * 10) /
-                    10;
+                    Math.round(Math.max(0, Math.min(60, parsed)) * 10) / 10;
                   if (seconds !== appearance.autoCollapseSeconds)
                     onAppearanceChange({
                       ...appearance,
@@ -347,16 +552,40 @@ export function BehaviorSettings({
                     });
                 }}
                 onPressEnter={(event) => event.currentTarget.blur()}
-                addonAfter={t("秒")}
+                suffix={t("秒")}
                 style={{ width: 116 }}
               />
             )}
           </Space>
         </SettingRow>
+        <SettingRow title={t("目标显示器")}>
+          <Space size={6}>
+            <Select
+              size="small"
+              aria-label={t("目标显示器")}
+              popupMatchSelectWidth={false}
+              className="behavior-monitor-select"
+              value={appearance.targetMonitorId ?? ""}
+              loading={monitorsLoading || monitorBusy}
+              disabled={!canEdit || !desktop || monitorBusy}
+              options={monitorOptions}
+              onChange={(value) => void selectMonitor(value)}
+            />
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={monitorsLoading}
+              disabled={!desktop || monitorBusy}
+              aria-label={t("刷新显示器")}
+              title={t("刷新显示器")}
+              onClick={() => void loadMonitors()}
+            />
+          </Space>
+        </SettingRow>
         <SettingRow title={t("任务栏模式")}>
           <Switch
             checked={appearance.taskbarMode}
-            disabled={!canEdit || !isTauri()}
+            disabled={!canEdit || !desktop}
             onChange={(checked) => {
               setTaskbarError(false);
               if (!checked) {
@@ -373,9 +602,9 @@ export function BehaviorSettings({
             }}
           />
           {taskbarError && (
-            <span role="alert">
+            <Typography.Text type="danger" role="alert">
               {t("无法放置到任务栏，请检查任务栏位置和灵动岛大小。")}
-            </span>
+            </Typography.Text>
           )}
         </SettingRow>
         <SettingRow
@@ -392,66 +621,6 @@ export function BehaviorSettings({
             }
           />
         </SettingRow>
-        <SettingRow title={t("灵动岛位置")}>
-          <Button
-            disabled={!isTauri() || positionReset}
-            onClick={() => {
-              if (appearance.taskbarMode)
-                onAppearanceChange({ ...appearance, taskbarMode: false });
-              void invoke("reset_island_position")
-                .then(() => {
-                  setPositionReset(true);
-                  window.setTimeout(() => setPositionReset(false), 1600);
-                })
-                .catch(() => undefined);
-            }}
-          >
-            {positionReset ? t("已恢复") : t("恢复默认位置")}
-          </Button>
-        </SettingRow>
-      </Section>
-
-      <Section title={t("全局快捷键")}>
-        <HotkeyRow
-          title={t("开始 / 暂停专注")}
-          fallback={{ combo: "Ctrl+Alt+P", double: false }}
-          disabled={!canEdit}
-          setting={appearance.hotkeyFocus}
-          onChange={(hotkeyFocus) =>
-            onAppearanceChange({ ...appearance, hotkeyFocus })
-          }
-        />
-        <HotkeyRow
-          title={t("记一杯水")}
-          fallback={{ combo: "Ctrl+Alt+W", double: false }}
-          disabled={!canEdit}
-          setting={appearance.hotkeyWater}
-          onChange={(hotkeyWater) =>
-            onAppearanceChange({ ...appearance, hotkeyWater })
-          }
-        />
-        <HotkeyRow
-          title={t("展开 / 收起灵动岛")}
-          fallback={{ combo: "Ctrl+Alt+E", double: false }}
-          disabled={!canEdit}
-          setting={appearance.hotkeyIsland}
-          onChange={(hotkeyIsland) =>
-            onAppearanceChange({ ...appearance, hotkeyIsland })
-          }
-        />
-        {hotkeyFailures.length > 0 && (
-          <Typography.Text type="warning" className="antd-hint">
-            {t("注册失败，可能被其他程序占用：")}
-            {hotkeyFailures
-              .map(
-                (failure) => `${hotkeyTitles[failure.action]} ${failure.combo}`,
-              )
-              .join("、")}
-          </Typography.Text>
-        )}
-      </Section>
-
-      <Section title={t("启动")}>
         <SettingRow title={t("开机自启动")}>
           <Switch
             checked={!!autostart}
@@ -461,19 +630,101 @@ export function BehaviorSettings({
           />
         </SettingRow>
       </Section>
-      <Section
-        title={t("桌面预览")}
-        className="behavior-preview"
-        extra={
-          <span className="section-inline-note">
-            {t(appearance.expandTrigger === "hover" ? "悬停展开" : "点击展开")}
-          </span>
-        }
-      >
-        <div className="preview-stage">
-          <IslandPreview appearance={appearance} />
-        </div>
-      </Section>
+
+      <div className="behavior-side-col">
+        <Section title={t("全局快捷键")}>
+          <HotkeyRow
+            title={hotkeyTitles.focus}
+            fallback={{ combo: "Ctrl+Alt+P", double: false }}
+            disabled={!canEdit}
+            setting={appearance.hotkeyFocus}
+            onChange={(next) => changeHotkey("focus", next)}
+          />
+          <HotkeyRow
+            title={hotkeyTitles.water}
+            fallback={{ combo: "Ctrl+Alt+W", double: false }}
+            disabled={!canEdit}
+            setting={appearance.hotkeyWater}
+            onChange={(next) => changeHotkey("water", next)}
+          />
+          <HotkeyRow
+            title={hotkeyTitles.island}
+            fallback={{ combo: "Ctrl+Alt+E", double: false }}
+            disabled={!canEdit}
+            setting={appearance.hotkeyIsland}
+            onChange={(next) => changeHotkey("island", next)}
+          />
+          <HotkeyRow
+            title={hotkeyTitles.micMute}
+            fallback={{ combo: "Ctrl+Alt+M", double: false }}
+            disabled={!canEdit}
+            setting={appearance.hotkeyMicMute}
+            onChange={(next) => changeHotkey("micMute", next)}
+          />
+          <HotkeyRow
+            title={hotkeyTitles.dnd}
+            fallback={{ combo: "Ctrl+Alt+D", double: false }}
+            disabled={!canEdit}
+            setting={appearance.hotkeyDnd}
+            onChange={(next) => changeHotkey("dnd", next)}
+          />
+          {hotkeyFailures.length > 0 && (
+            <Alert
+              type="warning"
+              className="hotkey-alert"
+              role="alert"
+              showIcon
+              title={
+                <>
+                  {t("注册失败，可能被其他程序占用：")}
+                  {hotkeyFailures
+                    .map(
+                      (failure) =>
+                        `${hotkeyTitles[failure.action] ?? failure.action} ${failure.combo}`,
+                    )
+                    .join("、")}
+                </>
+              }
+            />
+          )}
+        </Section>
+
+        <Section
+          title={t("桌面预览")}
+          className="behavior-preview"
+          extra={
+            <span className="section-inline-note">
+              {t(
+                appearance.expandTrigger === "hover" ? "悬停展开" : "点击展开",
+              )}
+            </span>
+          }
+        >
+          <div className="preview-stage">
+            <IslandPreview appearance={appearance} showModeSwitcher={false} />
+          </div>
+          <SettingRow title={t("灵动岛位置")}>
+            <Button
+              size="small"
+              disabled={!desktop || monitorBusy || positionReset}
+              onClick={() => {
+                if (appearance.taskbarMode)
+                  onAppearanceChange({ ...appearance, taskbarMode: false });
+                void invoke("reset_island_position", {
+                  monitorId: appearance.targetMonitorId ?? "",
+                })
+                  .then(() => {
+                    setPositionReset(true);
+                    window.setTimeout(() => setPositionReset(false), 1600);
+                  })
+                  .catch(() => undefined);
+              }}
+            >
+              {positionReset ? t("已恢复") : t("恢复默认位置")}
+            </Button>
+          </SettingRow>
+        </Section>
+      </div>
     </div>
   );
 }

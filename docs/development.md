@@ -80,7 +80,7 @@ GitHub Actions 在 `windows-latest` 上运行同一组检查（见 `.github/work
 
 ## 已知依赖告警
 
-当前稳定版 `imap` 依赖的 `imap-proto 0.10.2` 在现用 Rust 编译器下有未来兼容性警告。升级 Rust 或邮件依赖时应检查该警告，并重新验收网易邮箱的 IMAP ID 握手。
+邮件客户端固定使用 `imap 3.0.0-alpha.15` 预发布版，以避免旧版协议解析器的 Rust 未来兼容性警告。升级或发布前需用真实邮箱复测网易 IMAP ID 握手、登录及只读拉取。
 
 ## 发布
 

@@ -98,7 +98,9 @@ pub(crate) async fn set_island_peek(
     let app = window.app_handle();
     let peek = app.get_webview_window(PEEK_LABEL);
     let Some((appearance, anchor)) = appearance.zip(anchor) else {
-        return peek.as_ref().map_or(Ok(()), hide);
+        return peek.map_or(Ok(()), |peek| {
+            super::on_window_thread(peek, |peek| hide(&peek))
+        });
     };
     if !anchor.x.is_finite()
         || !anchor.y.is_finite()
@@ -121,7 +123,9 @@ pub(crate) async fn set_island_peek(
         side,
     }) = companion_geometry(&anchor, appearance.mascot, scale, origin, monitor)
     else {
-        return peek.as_ref().map_or(Ok(()), hide);
+        return peek.map_or(Ok(()), |peek| {
+            super::on_window_thread(peek, |peek| hide(&peek))
+        });
     };
     let peek = match peek {
         Some(peek) => peek,
@@ -145,7 +149,22 @@ pub(crate) async fn set_island_peek(
     if peek.outer_position().ok() != Some(position) {
         peek.set_position(position).map_err(|e| e.to_string())?;
     }
-    update_appearance(&peek, Some(PeekView { appearance, side }))?;
+    super::on_window_thread(peek, move |peek| {
+        update_appearance(&peek, Some(PeekView { appearance, side }))?;
+        sync_visibility(peek.app_handle())
+    })
+}
+
+// Fullscreen is temporary. Keep the requested appearance so restoration
+// cannot accidentally show a companion that was disabled while hidden.
+pub(super) fn sync_visibility(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(peek) = app.get_webview_window(PEEK_LABEL) else {
+        return Ok(());
+    };
+    let requested = APPEARANCE.lock().map_err(|e| e.to_string())?.is_some();
+    if !requested || super::ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst) {
+        return peek.hide().map_err(|e| e.to_string());
+    }
     if !peek.is_visible().unwrap_or(false) {
         peek.set_ignore_cursor_events(true)
             .map_err(|e| e.to_string())?;

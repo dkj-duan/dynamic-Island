@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { lyricAt, parseLyrics } from "../../domain/lyrics";
 import { t } from "../../services/i18n";
+import {
+  activeLyricIndex as findActiveLyricIndex,
+  extractAmbientColor,
+} from "./mediaAmbient";
 
 export type MediaState = {
   title: string;
@@ -12,11 +16,34 @@ export type MediaState = {
   canSeek: boolean;
 };
 
-export function useIslandMedia() {
+function sameMedia(a: MediaState | null, b: MediaState) {
+  return (
+    a?.title === b.title &&
+    a.artist === b.artist &&
+    a.playing === b.playing &&
+    a.positionSeconds === b.positionSeconds &&
+    a.durationSeconds === b.durationSeconds &&
+    a.canSeek === b.canSeek
+  );
+}
+
+export function useIslandMedia(appHidden: boolean) {
   const [media, setMedia] = useState<MediaState | null>(null);
-  const mediaSample = useRef(Date.now());
+  const [mediaSample, setMediaSample] = useState(Date.now);
   const lastMedia = useRef<MediaState | null>(null);
   const mediaMissingSince = useRef<number | null>(null);
+  const mounted = useRef(false);
+  const controlTimers = useRef(new Set<number>());
+  const inFlight = useRef<Promise<MediaState | null> | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    const timers = controlTimers.current;
+    return () => {
+      mounted.current = false;
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
   const [mediaNow, setMediaNow] = useState(Date.now);
   const [lyrics, setLyrics] = useState<{
     key: string;
@@ -32,10 +59,26 @@ export function useIslandMedia() {
     key: string;
     src: string | null;
   } | null>(null);
+  const [ambient, setAmbient] = useState<{
+    src: string;
+    color: string | null;
+  } | null>(null);
   const mediaKey = media ? JSON.stringify([media.title, media.artist]) : "";
   const mediaArtwork = artwork?.key === mediaKey ? artwork.src : null;
+  const mediaAmbient =
+    mediaArtwork && ambient?.src === mediaArtwork ? ambient.color : null;
   useEffect(() => {
-    if (!media?.title || !media.artist) return;
+    if (!mediaArtwork) return;
+    let active = true;
+    void extractAmbientColor(mediaArtwork).then((color) => {
+      if (active) setAmbient({ src: mediaArtwork, color });
+    });
+    return () => {
+      active = false;
+    };
+  }, [mediaArtwork]);
+  useEffect(() => {
+    if (!isTauri() || !media?.title || !media.artist) return;
     let active = true;
     const key = JSON.stringify([media.title, media.artist]);
     void invoke<{ text: string; synced: boolean }>("get_lyrics", {
@@ -55,19 +98,19 @@ export function useIslandMedia() {
   }, [media?.title, media?.artist, media?.durationSeconds]);
   const shouldTick = !!media?.playing && media.positionSeconds !== null;
   useEffect(() => {
-    if (!shouldTick) return;
-    const timer = window.setInterval(() => setMediaNow(Date.now()), 250);
+    if (appHidden || !shouldTick) return;
+    const tick = () => setMediaNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 250);
     return () => window.clearInterval(timer);
-  }, [shouldTick]);
+  }, [shouldTick, appHidden]);
   const mediaPosition =
     media?.positionSeconds == null
       ? null
       : Math.min(
           media.durationSeconds ?? Infinity,
           media.positionSeconds +
-            (media.playing
-              ? Math.max(0, mediaNow - mediaSample.current) / 1000
-              : 0),
+            (media.playing ? Math.max(0, mediaNow - mediaSample) / 1000 : 0),
         );
   const currentLyrics = lyrics?.key === mediaKey ? lyrics : null;
   const syncedLyrics = useMemo(
@@ -78,8 +121,12 @@ export function useIslandMedia() {
     syncedLyrics && mediaPosition !== null
       ? lyricAt(syncedLyrics, mediaPosition)
       : null;
+  const activeLyricIndex =
+    syncedLyrics && mediaPosition !== null
+      ? findActiveLyricIndex(syncedLyrics, mediaPosition)
+      : -1;
   useEffect(() => {
-    if (!mediaKey) return;
+    if (!isTauri() || !mediaKey || appHidden) return;
     let active = true;
     let retry: number | undefined;
     const [title, artist] = JSON.parse(mediaKey) as [string, string];
@@ -102,19 +149,28 @@ export function useIslandMedia() {
       active = false;
       window.clearTimeout(retry);
     };
-  }, [mediaKey]);
+  }, [mediaKey, appHidden]);
   const [mediaError, setMediaError] = useState("");
   // Consecutive polls without any media session. A session that vanishes for
   // a moment between tracks comes back within the grace window, so a long
   // media-less stretch only means nothing is playing at all and the polling
   // can slow down until the next session appears.
   const mediaMisses = useRef(0);
+  // Polls and control follow-ups can coincide. Share the pending native read.
+  function readMedia() {
+    return (inFlight.current ??= invoke<MediaState | null>(
+      "get_media_state",
+    ).finally(() => {
+      inFlight.current = null;
+    }));
+  }
   useEffect(() => {
+    if (!isTauri() || appHidden) return;
     let active = true;
     let timeout: number | undefined;
     const refresh = async () => {
       try {
-        const state = await invoke<MediaState | null>("get_media_state");
+        const state = await readMedia();
         if (!active) return;
         applyMediaState(state);
         mediaMisses.current = state?.title ? 0 : mediaMisses.current + 1;
@@ -132,23 +188,24 @@ export function useIslandMedia() {
       active = false;
       window.clearTimeout(timeout);
     };
-  }, []);
+  }, [appHidden]);
   function applyMediaState(state: MediaState | null) {
     const next = state?.title ? state : null;
     if (next) {
-      if (next.playing && next.positionSeconds !== null) {
-        mediaSample.current = Date.now();
-        setMediaNow(mediaSample.current);
-      }
-      lastMedia.current = next;
       mediaMissingSince.current = null;
+      // A player can repeat the same position. Re-anchor interpolation to
+      // its sample even when the rest of the snapshot can be reused.
+      if (next.playing && next.positionSeconds !== null) {
+        const now = Date.now();
+        setMediaSample(now);
+        setMediaNow(now);
+      }
+      if (sameMedia(lastMedia.current, next)) return;
+      lastMedia.current = next;
       setMedia(next);
       return;
     }
-    if (!lastMedia.current) {
-      setMedia(null);
-      return;
-    }
+    if (!lastMedia.current) return;
     // Players often report no session for a moment between tracks. Keep the
     // previous track for a short grace period instead of flashing "no media".
     if (mediaMissingSince.current === null) {
@@ -160,29 +217,43 @@ export function useIslandMedia() {
     }
   }
   async function refreshMedia() {
+    if (!isTauri() || !mounted.current) return;
     try {
-      const state = await invoke<MediaState | null>("get_media_state");
-      applyMediaState(state);
+      const state = await readMedia();
+      if (mounted.current) applyMediaState(state);
     } catch {
       /* the 2s poll retries */
     }
   }
   async function controlMedia(action: "previous" | "toggle" | "next") {
+    if (!isTauri()) return;
     const previous = media;
     // Flip the button before the player answers, then reconcile.
-    if (action === "toggle" && previous) {
-      setMedia({ ...previous, playing: !previous.playing });
-      mediaSample.current = Date.now();
-      setMediaNow(mediaSample.current);
-    }
+    const optimistic =
+      action === "toggle" && previous
+        ? {
+            ...previous,
+            positionSeconds: mediaPosition,
+            playing: !previous.playing,
+          }
+        : null;
+    if (optimistic) applyMediaState(optimistic);
     try {
       const applied = await invoke<boolean>("control_media", { action });
+      if (!mounted.current) return;
       if (!applied) throw new Error(t("播放器未响应此操作"));
       setMediaError("");
-      window.setTimeout(() => void refreshMedia(), 120);
-      window.setTimeout(() => void refreshMedia(), 600);
+      for (const delay of [120, 600]) {
+        const id = window.setTimeout(() => {
+          controlTimers.current.delete(id);
+          void refreshMedia();
+        }, delay);
+        controlTimers.current.add(id);
+      }
     } catch (error) {
-      if (action === "toggle") setMedia(previous);
+      if (!mounted.current) return;
+      if (optimistic && lastMedia.current === optimistic)
+        applyMediaState(previous);
       setMediaError(
         typeof error === "string" && error
           ? error
@@ -193,16 +264,17 @@ export function useIslandMedia() {
     }
   }
   async function seekMedia(positionSeconds: number) {
+    if (!isTauri()) return;
     try {
       const applied = await invoke<boolean>("seek_media", { positionSeconds });
+      if (!mounted.current) return;
       if (!applied) throw new Error("Seek unsupported");
       setMediaError("");
-      const state = await invoke<MediaState | null>("get_media_state");
-      applyMediaState(state);
+      await refreshMedia();
     } catch {
-      setMediaError(t("当前播放器暂不支持调整进度"));
+      if (mounted.current) setMediaError(t("当前播放器暂不支持调整进度"));
     } finally {
-      setSeekPreview(null);
+      if (mounted.current) setSeekPreview(null);
     }
   }
   // One lyric line for the music page: the synced line when there is one,
@@ -225,8 +297,11 @@ export function useIslandMedia() {
     media,
     mediaKey,
     mediaArtwork,
+    mediaAmbient,
     artwork,
     mediaPosition,
+    syncedLyrics,
+    activeLyricIndex,
     currentLyric,
     lyric,
     seekPreview,

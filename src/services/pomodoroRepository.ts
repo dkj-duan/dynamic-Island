@@ -10,14 +10,18 @@ import {
   type PomodoroSettings,
 } from "../domain/pomodoro";
 
-export async function loadPomodoroSettings(): Promise<PomodoroSettings> {
+export async function loadPomodoroSettingsStrict(): Promise<PomodoroSettings> {
   if (!isTauri()) return defaultPomodoroSettings;
-  try {
-    const value = await invoke<unknown | null>("load_pomodoro");
-    return parsePomodoroSettings(value) ?? defaultPomodoroSettings;
-  } catch {
-    return defaultPomodoroSettings;
-  }
+  const value = await invoke<unknown>("load_pomodoro");
+  if (value === null) return defaultPomodoroSettings;
+  const parsed = parsePomodoroSettings(value);
+  if (!parsed) throw new Error("Invalid pomodoro settings");
+  return parsed;
+}
+
+// Only the read-only island and preview may fall back when storage fails.
+export function loadPomodoroSettings(): Promise<PomodoroSettings> {
+  return loadPomodoroSettingsStrict().catch(() => defaultPomodoroSettings);
 }
 
 export async function savePomodoroSettings(

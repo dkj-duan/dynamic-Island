@@ -26,15 +26,24 @@ pub struct HotkeyBinding {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HotkeyConfig {
     pub focus: Option<HotkeyBinding>,
     pub water: Option<HotkeyBinding>,
     pub island: Option<HotkeyBinding>,
+    pub mic_mute: Option<HotkeyBinding>,
+    pub dnd: Option<HotkeyBinding>,
 }
 
 /// Registration slots, in `HotkeyConfig` field order; the strings double as
 /// the `global-hotkey` event payload.
-const SLOTS: [&str; 3] = ["focus", "water", "island"];
+const SLOTS: [&str; 5] = ["focus", "water", "island", "micMute", "dnd"];
+
+impl HotkeyConfig {
+    fn into_slots(self) -> [Option<HotkeyBinding>; SLOTS.len()] {
+        [self.focus, self.water, self.island, self.mic_mute, self.dnd]
+    }
+}
 
 /// What a parsed combo can do: register with the OS, or fire from the hook.
 enum ParsedCombo {
@@ -60,11 +69,13 @@ struct Binding {
 
 static WINDOW: OnceLock<isize> = OnceLock::new();
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
-static PENDING: Mutex<Option<HotkeyConfig>> = Mutex::new(None);
+static NEXT_REQUEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+static PENDING: Mutex<Option<(usize, HotkeyConfig)>> = Mutex::new(None);
 static FAILURES: Mutex<Vec<HotkeyFailure>> = Mutex::new(Vec::new());
-static BINDINGS: Mutex<[Option<Binding>; 3]> = Mutex::new([None, None, None]);
-static LAST_PRESS: Mutex<[Option<Instant>; 3]> = Mutex::new([None, None, None]);
-static SPAWN: Mutex<()> = Mutex::new(());
+static BINDINGS: Mutex<[Option<Binding>; SLOTS.len()]> = Mutex::new([const { None }; SLOTS.len()]);
+static LAST_PRESS: Mutex<[Option<Instant>; SLOTS.len()]> =
+    Mutex::new([const { None }; SLOTS.len()]);
+static APPLY: Mutex<()> = Mutex::new(());
 
 /// Keyboard-hook handle, or 0 while no modifier tap is bound.
 static HOOK: Mutex<isize> = Mutex::new(0);
@@ -80,6 +91,7 @@ static TAP_EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Custom messages that apply a configuration / report a modifier tap on the
 /// hotkey thread.
 const WM_APPLY_HOTKEYS: u32 = 0x8000; // WM_APP
+const WM_SHUTDOWN: u32 = 0x8002;
 const WM_MODIFIER_TAP: u32 = 0x8001;
 
 /// Two presses inside this window count as a double press.
@@ -94,9 +106,11 @@ pub struct HotkeyFailure {
 
 #[tauri::command]
 pub async fn apply_hotkeys(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     config: HotkeyConfig,
 ) -> Result<Vec<HotkeyFailure>, String> {
+    crate::require_window(&window, &["main", "island"])?;
     // The hotkey thread answers over SendMessage, which would freeze the
     // window thread if it ever wedged; keep the wait off the main thread.
     tauri::async_runtime::spawn_blocking(move || apply_hotkeys_blocking(app, config))
@@ -108,21 +122,44 @@ fn apply_hotkeys_blocking(
     app: tauri::AppHandle,
     config: HotkeyConfig,
 ) -> Result<Vec<HotkeyFailure>, String> {
+    let _guard = APPLY.lock().map_err(|_| "快捷键线程不可用")?;
+    if crate::background::stopping() {
+        return Err("应用正在退出".into());
+    }
     let hwnd = ensure_thread(app)?;
+    let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    *PENDING.lock().map_err(|_| "快捷键状态不可用")? = Some((request, config));
+    if !send(hwnd, WM_APPLY_HOTKEYS, request) {
+        PENDING.lock().map_err(|_| "快捷键状态不可用")?.take();
+        return Err("快捷键应用超时或线程不可用".into());
+    }
+    let failures = FAILURES.lock().map_err(|_| "快捷键状态不可用")?;
+    Ok(failures.clone())
+}
+
+fn send(hwnd: isize, message: u32, request: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SendMessageTimeoutW,
+    };
     unsafe {
-        *PENDING.lock().map_err(|_| "快捷键状态不可用".to_string())? = Some(config);
-        // SendMessage blocks until the hotkey thread has applied the new
-        // configuration, so the caller sees this registration's failures.
-        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+        SendMessageTimeoutW(
             hwnd as _,
-            WM_APPLY_HOTKEYS,
+            message,
+            request,
             0,
-            0,
-        );
-        let failures = FAILURES
-            .lock()
-            .map_err(|_| "快捷键状态不可用".to_string())?;
-        Ok(failures.clone())
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            2000,
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+pub fn shutdown() {
+    let _guard = APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&hwnd) = WINDOW.get()
+        && !send(hwnd, WM_SHUTDOWN, 0)
+    {
+        remove_hook();
     }
 }
 
@@ -224,10 +261,6 @@ fn ensure_thread(app: tauri::AppHandle) -> Result<isize, String> {
     if let Some(hwnd) = WINDOW.get() {
         return Ok(*hwnd);
     }
-    let _guard = SPAWN.lock().map_err(|_| "快捷键线程不可用".to_string())?;
-    if let Some(hwnd) = WINDOW.get() {
-        return Ok(*hwnd);
-    }
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     std::thread::spawn(move || hotkey_thread(app, tx));
     rx.recv_timeout(Duration::from_secs(5))
@@ -295,6 +328,7 @@ fn hotkey_thread(app: tauri::AppHandle, ready: mpsc::Sender<Result<(), String>>)
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
     }
 }
 
@@ -307,9 +341,18 @@ unsafe extern "system" fn wnd_proc(
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
         use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_HOTKEY};
+        if msg == WM_SHUTDOWN {
+            TAP_WATCHED.store(0, Ordering::Relaxed);
+            remove_hook();
+            for id in 1..=SLOTS.len() {
+                UnregisterHotKey(hwnd, id as i32);
+            }
+            windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            return 0;
+        }
         if msg == WM_HOTKEY {
             if let Some(app) = APP.get()
-                && let Some(slot) = wparam.checked_sub(1).filter(|index| *index < 3)
+                && let Some(slot) = wparam.checked_sub(1).filter(|index| *index < SLOTS.len())
                 && should_fire(slot)
             {
                 let _ = tauri::Emitter::emit_to(app, "island", "global-hotkey", SLOTS[slot]);
@@ -335,16 +378,25 @@ unsafe extern "system" fn wnd_proc(
             return 0;
         }
         if msg == WM_APPLY_HOTKEYS {
-            let config = PENDING.lock().ok().and_then(|mut pending| pending.take());
-            if let Some(config) = config {
-                let slots = [config.focus, config.water, config.island];
+            // A timed-out message cannot consume the next caller's config.
+            let config = PENDING
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.take_if(|(request, _)| *request == wparam));
+            if let Some((_, config)) = config {
+                let slots = config.into_slots();
                 let mut failures = Vec::new();
-                let mut next: [Option<Binding>; 3] = [None, None, None];
+                let mut next: [Option<Binding>; SLOTS.len()] = [const { None }; SLOTS.len()];
                 let mut watched = 0u32;
                 let mut modifier_slots: Vec<(usize, String)> = Vec::new();
+                // Release all slots before reassigning a combo to a different action.
+                for id in 1..=SLOTS.len() {
+                    let _ = UnregisterHotKey(hwnd, id as i32);
+                }
+                if let Ok(mut last) = LAST_PRESS.lock() {
+                    last.fill(None);
+                }
                 for (index, binding) in slots.into_iter().enumerate() {
-                    // A stale registration for a now-disabled slot must go.
-                    let _ = UnregisterHotKey(hwnd, (index + 1) as i32);
                     let Some(binding) = binding else {
                         continue;
                     };
@@ -525,6 +577,26 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
+
+    #[test]
+    fn new_hotkeys_are_optional_and_emit_the_configured_action_names() {
+        let old: super::HotkeyConfig =
+            serde_json::from_str(r#"{"focus":null,"water":null,"island":null}"#).unwrap();
+        assert!(old.into_slots().iter().all(Option::is_none));
+        let config: super::HotkeyConfig = serde_json::from_value(serde_json::json!({
+            "micMute":{"combo":"Ctrl+M","double":false},
+            "dnd":{"combo":"Alt","double":true}
+        }))
+        .unwrap();
+        let slots = config.into_slots();
+        assert_eq!(super::SLOTS[3..], ["micMute", "dnd"]);
+        assert!(matches!(
+            parse_combo(&slots[3].as_ref().unwrap().combo),
+            Some(Combo(_, _))
+        ));
+        let dnd = slots[4].as_ref().unwrap();
+        assert!(dnd.double && matches!(parse_combo(&dnd.combo), Some(Modifier(_))));
+    }
 
     #[test]
     fn parses_combos() {

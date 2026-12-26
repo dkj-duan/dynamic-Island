@@ -1,7 +1,10 @@
 import { t } from "../services/i18n";
-import type { AppearanceSettings } from "./settings";
+import type { AppearanceSettings, StatusNoticeFilters } from "./settings";
+import type { PerfSnapshot } from "./perf";
 
-export type SystemStatus = {
+export type SystemStatus = PerfSnapshot & {
+  micMuted: boolean | null;
+  micActive: boolean | null;
   volume: number | null;
   muted: boolean | null;
   onAc: boolean | null;
@@ -33,6 +36,25 @@ export type SystemNotice = {
 };
 
 export type NotificationSource = "wechat" | "qq" | "system";
+
+export function isStatusNoticeAllowed(
+  notice: SystemNotice,
+  filters: StatusNoticeFilters,
+): boolean {
+  if (notice.kind === "notification") return true;
+  return filters[notice.kind === "audio" ? "audioDevice" : notice.kind];
+}
+
+export function isAppNotificationBlocked(
+  appName: string,
+  blockedApps: readonly string[],
+): boolean {
+  const app = appName.trim().toLowerCase();
+  return blockedApps.some((entry) => {
+    const pattern = entry.trim().toLowerCase();
+    return pattern !== "" && app.includes(pattern);
+  });
+}
 
 /** Hidden message content is signalled only by its attention badge. */
 export function shouldShowNotificationFlash(

@@ -294,7 +294,7 @@ export function CapsuleContent({
           <span className={`island-timer-value mode-${timerMode}`}>
             {timerStatus === "finished" ? t("时间到") : remaining}
           </span>
-          {timerProgress !== null && (
+          {timerProgress !== null && timerStatus !== "running" && (
             <span className="compact-timer-track" aria-hidden="true" />
           )}
         </span>
@@ -318,7 +318,7 @@ export function CapsuleContent({
         />
       ) : (
         <IdleWidgets
-          key={`${appearance.idleStyle}:${appearance.idleWidgets.join(",")}:${reservedWidth ?? 0}`}
+          key={`${appearance.idleStyle}:${appearance.idleWidgets.join(",")}`}
           appearance={appearance}
           data={idleData}
           mascotReaction={mascotReaction}
@@ -397,22 +397,32 @@ function MediaCapsule({
     media.title,
     lyricText,
     reservedWidth ?? 0,
+    appearance.islandMascotPlacement,
+    appearance.idleWidgets.includes("mascot"),
+    appearance.islandMascot,
+    mediaPosition !== null && mediaPosition >= 600,
   ].join("|");
   useLayoutEffect(() => {
     const capsule = capsuleRef.current;
     const copy = copyRef.current;
     const inner = lyricInnerRef.current;
     if (!capsule || !copy || !inner) return;
-    // The lyric inner is width:max-content, so its offsetWidth is the full
-    // text width even while the panel still clamps the capsule.
+    // The shell may still be animating from a much narrower idle width.
+    // Measure the fixed siblings, not the temporarily squeezed parent.
+    const style = getComputedStyle(capsule);
+    const fixed =
+      parseFloat(style.paddingLeft) +
+      parseFloat(style.paddingRight) +
+      parseFloat(style.columnGap) * (capsule.childElementCount - 1) +
+      Array.from(capsule.children).reduce(
+        (width, child) =>
+          width + (child === copy ? 0 : (child as HTMLElement).offsetWidth),
+        0,
+      );
     const natural = Math.max(
-      copy.scrollWidth,
       inner.offsetWidth,
       titleRef.current?.scrollWidth ?? 0,
     );
-    // Everything around the copy keeps its width while clamped, so the
-    // difference isolates the fixed part.
-    const fixed = capsule.offsetWidth - copy.offsetWidth;
     const copyCap = Math.max(
       0,
       MEDIA_CAPSULE_MAX - (reservedWidth ?? 0) - fixed,
@@ -507,9 +517,10 @@ function MediaCapsule({
           )}
         </span>
       </span>
-      {appearance.islandMascotPlacement === "inline" && (
-        <IslandMascot mascot={appearance.islandMascot} pose={pose} media />
-      )}
+      {appearance.islandMascotPlacement === "inline" &&
+        appearance.idleWidgets.includes("mascot") && (
+          <IslandMascot mascot={appearance.islandMascot} pose={pose} media />
+        )}
     </span>
   );
 }

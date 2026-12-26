@@ -9,23 +9,22 @@ type MessageAppMeta = {
   label: string;
   icon: React.ReactNode;
   openLabel: string;
-  enableHint: string;
 };
 
-const MESSAGE_APPS: Record<"wechat" | "qq", MessageAppMeta> = {
-  wechat: {
-    label: t("微信"),
-    icon: <WechatIcon size={16} />,
-    openLabel: t("打开微信"),
-    enableHint: t("在消息提醒设置中开启微信消息上岛。"),
-  },
-  qq: {
-    label: t("QQ"),
-    icon: <QQIcon size={16} />,
-    openLabel: t("打开QQ"),
-    enableHint: t("在消息提醒设置中开启QQ消息上岛。"),
-  },
-};
+function messageApps(): Record<"wechat" | "qq", MessageAppMeta> {
+  return {
+    wechat: {
+      label: t("微信"),
+      icon: <WechatIcon size={16} />,
+      openLabel: t("打开微信"),
+    },
+    qq: {
+      label: t("QQ"),
+      icon: <QQIcon size={16} />,
+      openLabel: t("打开QQ"),
+    },
+  };
+}
 
 /**
  * The aggregated messages page: one compact row per watched chat app, so the
@@ -43,10 +42,11 @@ export function MessagesPage({
   language: string;
   onOpenApp: (source: "wechat" | "qq") => void;
 }) {
+  const apps = messageApps();
   const entries = (["wechat", "qq"] as const).flatMap((source) => {
     const latest = messages[source][0];
     if (!latest) return [];
-    const meta = MESSAGE_APPS[source];
+    const meta = apps[source];
     const showText = sources[source]?.showText ?? true;
     const { sender, text } = messageView(latest.text, showText);
     return [
@@ -75,7 +75,7 @@ export function MessagesPage({
           title={t("暂无新消息")}
           hint={
             anyEnabled
-              ? t("新的微信消息会显示在这里。")
+              ? t("新的消息会显示在这里。")
               : t("在消息提醒设置中开启消息上岛。")
           }
         />
@@ -85,7 +85,7 @@ export function MessagesPage({
   return (
     <div className="island-message-list">
       {entries.map((entry) => {
-        const meta = MESSAGE_APPS[entry.source];
+        const meta = apps[entry.source];
         return (
           <button
             key={entry.source}

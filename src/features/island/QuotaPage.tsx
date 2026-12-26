@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import {
   aiProviderName,
   type QuotaItem,
+  quotaPercent,
   quotaRings,
 } from "../../domain/aiQuota";
 import type { AiAccount, AiResult } from "../ai/useAiQuota";
@@ -30,6 +31,7 @@ export function QuotaPage({
   setSelectedAiId,
   language,
 }: Props) {
+  const compactList = selectedItems.length > 2;
   return (
     <div className="quota-view">
       {accounts.length === 0 ? (
@@ -53,7 +55,10 @@ export function QuotaPage({
               />
             </div>
           )}
-          <div className="quota-hero-copy">
+          <div
+            className="quota-hero-copy"
+            style={compactList ? { gap: 2 } : undefined}
+          >
             <div className="quota-hero-line">
               {accounts.length > 1 ? (
                 <div
@@ -94,14 +99,19 @@ export function QuotaPage({
                 <em className="quota-hero-pin">{t("常驻")}</em>
               )}
             </div>
-            <div className="quota-metrics">
+            <div
+              className="quota-metrics"
+              style={compactList ? { gap: 2, overflowY: "hidden" } : undefined}
+            >
               {selectedItems.length ? (
                 selectedItems.map((item, index) => {
                   const ringIndex = selectedRings.findIndex(
                     (ring) => ring.item === item,
                   );
                   const percent =
-                    ringIndex >= 0 ? selectedRings[ringIndex].percent : null;
+                    ringIndex >= 0
+                      ? selectedRings[ringIndex].percent
+                      : quotaPercent(item.value);
                   // A lone ring already shows its percentage in the
                   // middle, so that row carries the reset time
                   // instead of repeating the number.
@@ -116,6 +126,7 @@ export function QuotaPage({
                   // and the stamp lives in the tooltip.
                   const resetInRow =
                     resetLabel !== null && selectedRings.length === 1;
+                  const displayLabel = t(item.label);
                   return (
                     <div
                       className="quota-metric"
@@ -124,12 +135,22 @@ export function QuotaPage({
                         resetLabel ? `${t("重置")} ${resetLabel}` : undefined
                       }
                     >
-                      <div className="quota-metric-head">
-                        <span className="quota-metric-label">
+                      <div
+                        className="quota-metric-head"
+                        style={
+                          compactList
+                            ? { fontSize: 10.5, lineHeight: "14px", gap: 5 }
+                            : undefined
+                        }
+                      >
+                        <span
+                          className="quota-metric-label"
+                          style={compactList ? { maxWidth: "56%" } : undefined}
+                        >
                           {ringIndex >= 0 && (
                             <i className={`quota-dot quota-dot-${ringIndex}`} />
                           )}
-                          {item.label}
+                          {displayLabel}
                         </span>
                         {percent !== null && (
                           <span
@@ -137,10 +158,20 @@ export function QuotaPage({
                             aria-hidden="true"
                           >
                             <span
-                              className={`quota-metric-fill quota-fill-${ringIndex}`}
+                              className={
+                                ringIndex >= 0
+                                  ? `quota-metric-fill quota-fill-${ringIndex}`
+                                  : "quota-metric-fill"
+                              }
                               style={
                                 {
                                   "--fill": `${percent}%`,
+                                  ...(ringIndex < 0
+                                    ? {
+                                        background:
+                                          "color-mix(in srgb, var(--island-custom-text, #d2d2dc) 52%, transparent)",
+                                      }
+                                    : {}),
                                 } as CSSProperties
                               }
                             />
@@ -151,7 +182,15 @@ export function QuotaPage({
                             {`${t("重置")} ${resetLabel ?? ""}`}
                           </span>
                         ) : percentInRing ? null : (
-                          <strong>{item.value}</strong>
+                          <strong
+                            style={
+                              compactList
+                                ? { fontSize: 11, lineHeight: "14px" }
+                                : undefined
+                            }
+                          >
+                            {item.value}
+                          </strong>
                         )}
                       </div>
                     </div>

@@ -1,7 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { ExpandTrigger } from "../../domain/settings";
 import { t } from "../../services/i18n";
+import { unionRects } from "./islandHelpers";
 import {
   BOUNDS_EPSILON_PX,
   BOUNDS_SETTLE_MS,
@@ -15,8 +22,8 @@ import {
 } from "./motion";
 
 /**
- * Resolves when the panel's height morph finishes (or the motion duration
- * plus settle buffer elapses — a busy webview can swallow `transitionend`).
+ * Resolves when the panel's scale animation finishes (or the motion duration
+ * plus settle buffer elapses — a busy webview can swallow `animationend`).
  * The timeout comes from the caller because expand and collapse use
  * different durations; under reduced motion there is no morph at all.
  */
@@ -29,14 +36,15 @@ function waitForPanelTransition(
   return new Promise((resolve) => {
     const finish = () => {
       window.clearTimeout(timeout);
-      element.removeEventListener("transitionend", onEnd);
+      element.removeEventListener("animationend", onEnd);
       resolve();
     };
-    const onEnd = (event: TransitionEvent) => {
-      if (event.target === element && event.propertyName === "height") finish();
+    const onEnd = (event: AnimationEvent) => {
+      if (event.target === element && event.animationName === "island-morph")
+        finish();
     };
     const timeout = window.setTimeout(finish, timeoutMs);
-    element.addEventListener("transitionend", onEnd);
+    element.addEventListener("animationend", onEnd);
   });
 }
 
@@ -93,6 +101,11 @@ export function useExpandCollapse(options: {
   alertKind: AlertKind | null;
   /** Compact action controls take priority over hover expansion. */
   blockHoverExpand: boolean;
+  /** Suppress auto-collapse while the user has pinned the expanded panel. */
+  pinned?: boolean;
+  /** Optional floating overlay (e.g. context menu) whose rect must stay clickable. */
+  extraBoundsRef?: RefObject<HTMLElement | null>;
+  extraBoundsActive?: boolean;
 }) {
   const {
     expandTrigger,
@@ -110,11 +123,17 @@ export function useExpandCollapse(options: {
     alertToken,
     alertKind,
     blockHoverExpand,
+    pinned = false,
+    extraBoundsRef,
+    extraBoundsActive = false,
   } = options;
   const panel = useRef<HTMLDivElement>(null);
+  const scheduleCollapseRef = useRef<() => void>(() => {});
   const collapseTimeout = useRef<number | null>(null);
   const hoverTimeout = useRef<number | null>(null);
   const hoverBlocked = useRef(blockHoverExpand);
+  const pinnedRef = useRef(pinned);
+  const extraBoundsActiveRef = useRef(extraBoundsActive);
   useLayoutEffect(() => {
     hoverBlocked.current = blockHoverExpand;
     if (blockHoverExpand && hoverTimeout.current !== null) {
@@ -122,6 +141,17 @@ export function useExpandCollapse(options: {
       hoverTimeout.current = null;
     }
   }, [blockHoverExpand]);
+  useLayoutEffect(() => {
+    pinnedRef.current = pinned;
+    const dismissed = extraBoundsActiveRef.current && !extraBoundsActive;
+    extraBoundsActiveRef.current = extraBoundsActive;
+    if (dismissed && !panel.current?.matches(":hover"))
+      scheduleCollapseRef.current?.();
+    if ((pinned || extraBoundsActive) && collapseTimeout.current !== null) {
+      window.clearTimeout(collapseTimeout.current);
+      collapseTimeout.current = null;
+    }
+  }, [pinned, extraBoundsActive]);
   // A page switch can shrink the panel under a stationary pointer, which the
   // browser reports as a mouseleave; that synthetic leave must not collapse it.
   const ignoreLeaveUntil = useRef(0);
@@ -131,8 +161,10 @@ export function useExpandCollapse(options: {
     active: boolean;
   } | null>(null);
   const dragMoved = useRef(false);
-  const scheduleCollapseRef = useRef<() => void>(() => {});
+
   const [expanded, setExpanded] = useState(false);
+  const [passiveExpansion, setPassiveExpansion] = useState(false);
+  const pendingMorph = useRef(false);
   const [transitioning, setTransitioning] = useState(false);
   function cancelAutoCollapse() {
     if (collapseTimeout.current !== null) {
@@ -155,11 +187,21 @@ export function useExpandCollapse(options: {
   const engagedRef = useRef(false);
   function scheduleAutoCollapse() {
     cancelAutoCollapse();
-    if (!expanded || transitioning) return;
+    if (
+      !expanded ||
+      transitioning ||
+      pinnedRef.current ||
+      extraBoundsActiveRef.current
+    )
+      return;
     const delay = Math.max(autoCollapseSeconds * 1000, reminderHoldRemaining());
     collapseTimeout.current = window.setTimeout(() => {
       collapseTimeout.current = null;
-      if (!panel.current?.matches(":hover")) {
+      if (
+        !pinnedRef.current &&
+        !extraBoundsActiveRef.current &&
+        !panel.current?.matches(":hover")
+      ) {
         void toggleExpanded();
       }
     }, delay);
@@ -289,7 +331,8 @@ export function useExpandCollapse(options: {
    * the pointer has actually reached the panel.
    */
   async function toggleExpanded(passive = false, engaged = !passive) {
-    if (transitioning) return false;
+    if (pendingMorph.current) return false;
+    pendingMorph.current = true;
     setTransitioning(true);
     try {
       if (expanded) {
@@ -313,6 +356,7 @@ export function useExpandCollapse(options: {
           panel.current,
           PANEL_EXPAND_TIMEOUT_MS,
         );
+        setPassiveExpansion(passive);
         setExpanded(true);
         await animation;
       }
@@ -322,6 +366,7 @@ export function useExpandCollapse(options: {
       onError(t("窗口调整失败，请重试"));
       return false;
     } finally {
+      pendingMorph.current = false;
       setTransitioning(false);
     }
   }
@@ -422,6 +467,66 @@ export function useExpandCollapse(options: {
     }
     if (reminderHoldRemaining() > 0) scheduleCollapseRef.current();
   }, [expanded, transitioning]);
+  // Lay out at the final size once. Animate from the preceding border box
+  // on the compositor, keeping the WebView and the native hit region stable.
+  useLayoutEffect(() => {
+    const element = panel.current;
+    if (!element) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let previous: ResizeObserverSize | undefined;
+    let previousExpanded = false;
+    const clear = (event: AnimationEvent) => {
+      if (event.target === element && event.animationName === "island-morph")
+        delete element.dataset.morph;
+    };
+    const observer = new ResizeObserver(([entry]) => {
+      const box = entry.borderBoxSize[0];
+      if (!box?.inlineSize || !box.blockSize) return;
+      const before = previous;
+      const opened =
+        element.parentElement?.classList.contains("is-expanded") ?? false;
+      const changed = previousExpanded !== opened;
+      previousExpanded = opened;
+      previous = box;
+      if (
+        !before ||
+        reduced.matches ||
+        element.closest('[data-app-hidden="true"]')
+      )
+        return;
+      if (
+        before.inlineSize === box.inlineSize &&
+        before.blockSize === box.blockSize
+      )
+        return;
+      element.style.setProperty(
+        "--morph-x",
+        String(before.inlineSize / box.inlineSize),
+      );
+      element.style.setProperty(
+        "--morph-y",
+        String(before.blockSize / box.blockSize),
+      );
+      if (element.dataset.morph) {
+        delete element.dataset.morph;
+        // Only an interrupted morph needs a restart.
+        void element.offsetWidth;
+      }
+      element.dataset.morph = changed ? (opened ? "open" : "close") : "resize";
+    });
+    observer.observe(element, { box: "border-box" });
+    const stopMotion = () => {
+      delete element.dataset.morph;
+    };
+    reduced.addEventListener("change", stopMotion);
+    element.addEventListener("animationend", clear);
+    return () => {
+      observer.disconnect();
+      reduced.removeEventListener("change", stopMotion);
+      element.removeEventListener("animationend", clear);
+      delete element.dataset.morph;
+    };
+  }, []);
   // The window is a large transparent surface; keep its native hit region on
   // the visible panel so clicks in the empty area reach the apps below. The
   // region only grows while the layout animates and is tightened once the
@@ -441,10 +546,25 @@ export function useExpandCollapse(options: {
     } | null = null;
     const send = (settled: boolean) => {
       if (disposed) return;
-      const rect = element.getBoundingClientRect();
-      // During the morph the panel resizes every frame; skip the IPC when the
-      // rect has not moved since the last send. The settled send always goes
-      // through so the native region actually tightens.
+      // Report the final layout box, independent of the spring transform.
+      const panelRect = {
+        x: element.offsetLeft,
+        y: element.offsetTop,
+        width: element.offsetWidth,
+        height: element.offsetHeight,
+      };
+      const extraElement = extraBoundsActive ? extraBoundsRef?.current : null;
+      // The menu is fixed. Ignore its temporary entry transform.
+      const extraRect = extraElement
+        ? {
+            x: extraElement.offsetLeft,
+            y: extraElement.offsetTop,
+            width: extraElement.offsetWidth,
+            height: extraElement.offsetHeight,
+          }
+        : null;
+      const rect = unionRects(panelRect, extraRect);
+      // Skip duplicate observer reports but always tighten settled bounds.
       const moved =
         !lastSent ||
         Math.abs(rect.x - lastSent.x) >= BOUNDS_EPSILON_PX ||
@@ -464,7 +584,7 @@ export function useExpandCollapse(options: {
         width: rect.width,
         height: rect.height,
         settled,
-        peek: peekEnabled && !expanded,
+        peek: peekEnabled && !expanded && !extraBoundsActive,
       }).catch(() => undefined);
     };
     const schedule = () => {
@@ -477,7 +597,17 @@ export function useExpandCollapse(options: {
     };
     const observer = new ResizeObserver(schedule);
     observer.observe(element);
-    const initial = window.setTimeout(() => send(true), 0);
+    if (extraBoundsActive && extraBoundsRef?.current) {
+      observer.observe(extraBoundsRef.current);
+    }
+    const initial = window.setTimeout(
+      () =>
+        send(
+          (!pendingMorph.current && !element.dataset.morph) ||
+            extraBoundsActive,
+        ),
+      0,
+    );
     window.addEventListener("resize", schedule);
     return () => {
       disposed = true;
@@ -487,7 +617,14 @@ export function useExpandCollapse(options: {
       window.clearTimeout(initial);
       window.removeEventListener("resize", schedule);
     };
-  }, [scale, taskbarMode, expanded, peekEnabled]);
+  }, [
+    scale,
+    taskbarMode,
+    expanded,
+    peekEnabled,
+    extraBoundsActive,
+    extraBoundsRef,
+  ]);
   /** Marks a programmatic page switch so the synthetic mouseleave is ignored. */
   function notePageSwitch() {
     ignoreLeaveUntil.current = Date.now() + PAGE_SWITCH_LEAVE_GRACE_MS;
@@ -504,6 +641,7 @@ export function useExpandCollapse(options: {
   }
   return {
     expanded,
+    passiveExpansion,
     transitioning,
     panel,
     notePageSwitch,

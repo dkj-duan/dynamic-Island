@@ -1,7 +1,7 @@
 {
   "name": "dynamic-island",
   "private": true,
-  "version": "0.2.72",
+  "version": "0.3.0",
   "description": "A Windows dynamic island for timers, water, media, mail codes, AI quota and audio devices.",
   "license": "MIT",
   "author": "dkj",
@@ -31,9 +31,6 @@
   },
   "dependencies": {
     "@ant-design/icons": "^6.3.4",
-    "@radix-ui/react-alert-dialog": "^1.2.1",
-    "@radix-ui/react-dialog": "^1.3.1",
-    "@radix-ui/react-select": "^2.4.1",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "antd": "^6.7.0",

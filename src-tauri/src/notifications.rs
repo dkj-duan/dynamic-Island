@@ -39,9 +39,11 @@ pub async fn get_notification_access() -> Result<&'static str, String> {
 
 #[tauri::command]
 pub async fn set_notification_forwarding(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
     tauri::async_runtime::spawn_blocking(move || set_forwarding(app, enabled))
         .await
         .map_err(|error| error.to_string())?
@@ -49,7 +51,8 @@ pub async fn set_notification_forwarding(
 
 /// Opens the system page that owns the notification access switch.
 #[tauri::command]
-pub fn open_notification_settings() -> Result<(), String> {
+pub fn open_notification_settings(window: tauri::WebviewWindow) -> Result<(), String> {
+    crate::require_window(&window, &["main"])?;
     std::process::Command::new("explorer")
         .arg("ms-settings:notifications")
         .spawn()
@@ -91,7 +94,7 @@ pub fn set_forwarding(app: tauri::AppHandle, enabled: bool) -> Result<(), String
     let mut state = FORWARDING
         .lock()
         .map_err(|_| "通知转发状态不可用".to_string())?;
-    if enabled {
+    if enabled && !crate::background::stopping() {
         if state.is_some() {
             return Ok(());
         }
@@ -175,12 +178,7 @@ fn worker(app: tauri::AppHandle, stop: mpsc::Receiver<()>) -> Result<(), String>
         // forward what has not been seen yet. Ids accumulate for the whole
         // session, but a session's worth of u32 keys is negligible. Without
         // the change event (no package identity), enumerate on the slow tick.
-        let mut fresh = false;
-        while let Ok(id) = event_rx.try_recv() {
-            if id != 0 && seen.insert(id) {
-                fresh = true;
-            }
-        }
+        let mut fresh = drain_events(&event_rx, &seen);
         if token == 0 && next_poll <= Instant::now() {
             fresh = true;
             next_poll = Instant::now() + POLL_INTERVAL;
@@ -192,7 +190,7 @@ fn worker(app: tauri::AppHandle, stop: mpsc::Receiver<()>) -> Result<(), String>
             continue;
         };
         for notification in toasts {
-            if !seen.insert(notification.Id().unwrap_or(0)) {
+            if !claim_toast(&mut seen, notification.Id().unwrap_or(0)) {
                 continue;
             }
             if let Some(payload) = describe(&notification) {
@@ -204,6 +202,28 @@ fn worker(app: tauri::AppHandle, stop: mpsc::Receiver<()>) -> Result<(), String>
         let _ = listener.RemoveNotificationChanged(token);
     }
     result
+}
+
+fn drain_events(events: &mpsc::Receiver<u32>, seen: &HashSet<u32>) -> bool {
+    let mut fresh = false;
+    while let Ok(id) = events.try_recv() {
+        if id != 0 && !seen.contains(&id) {
+            fresh = true;
+        }
+    }
+    fresh
+}
+
+fn claim_toast(seen: &mut HashSet<u32>, id: u32) -> bool {
+    id != 0 && seen.insert(id)
+}
+
+fn toast_line(value: &str) -> Option<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(80).collect())
 }
 
 /// How often the polling fallback enumerates toasts. The query is bounded
@@ -329,16 +349,10 @@ fn describe(notification: &UserNotification) -> Option<AppNotification> {
                     (0..elements.Size().ok()?)
                         .filter_map(|index| elements.GetAt(index).ok())
                         .filter_map(|item| item.Text().ok())
-                        .map(|value| value.to_string())
-                        .find(|value| !value.trim().is_empty())
+                        .find_map(|value| toast_line(&value.to_string()))
                 })
                 .next()
         })?;
-    // The capsule shows a single line; keep a hard ceiling on the length.
-    let text: String = text.chars().take(80).collect();
-    if text.trim().is_empty() {
-        return None;
-    }
     Some(AppNotification {
         app,
         text,
@@ -397,5 +411,42 @@ where
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_requests_one_scan_without_consuming_toasts() {
+        let (tx, rx) = mpsc::channel();
+        let mut seen = HashSet::from([1]);
+        for id in [0, 1, 2, 2, 3] {
+            tx.send(id).unwrap();
+        }
+        assert!(drain_events(&rx, &seen));
+        assert!(!drain_events(&rx, &seen));
+        assert!(claim_toast(&mut seen, 2));
+        assert!(claim_toast(&mut seen, 3));
+        tx.send(2).unwrap();
+        assert!(!drain_events(&rx, &seen));
+    }
+
+    #[test]
+    fn polling_skips_history_invalid_ids_and_duplicates() {
+        let mut seen = HashSet::from([1]);
+        let forwarded: Vec<_> = [0, 1, 2, 2, 3, 1, 3]
+            .into_iter()
+            .filter(|id| claim_toast(&mut seen, *id))
+            .collect();
+        assert_eq!(forwarded, [2, 3]);
+    }
+
+    #[test]
+    fn text_is_one_nonempty_line_limited_by_characters() {
+        assert_eq!(toast_line(" \t\r\n"), None);
+        assert_eq!(toast_line(" \r\n  标题  \n正文").as_deref(), Some("标题"));
+        assert_eq!(toast_line(&"岛".repeat(85)), Some("岛".repeat(80)));
     }
 }

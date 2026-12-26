@@ -35,6 +35,7 @@ export function useIslandSedentary(
   const [sedentary, setSedentary] = useState<SedentarySettings>(
     defaultSedentarySettings,
   );
+  const receivedSettings = useRef(false);
   const sedentaryRef = useRef(sedentary);
   const [sedentaryReminder, setSedentaryReminder] = useState(false);
   // The nudge stays configurable long; the timer reads it through a ref so
@@ -62,16 +63,49 @@ export function useIslandSedentary(
   useEffect(() => {
     sedentaryRef.current = sedentary;
   }, [sedentary]);
+  function applyBreak(at: number, day = localDay(at)) {
+    lastBreakRef.current = at;
+    progressDayRef.current = day;
+    setLastBreakAt(at);
+    lastReminderRef.current = at;
+    snoozedUntilRef.current = null;
+    setSedentaryReminder(false);
+  }
   useEffect(() => {
-    lastBreakRef.current = lastBreakAt;
-  }, [lastBreakAt]);
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ day?: string; lastBreakAt?: number }>(
+      "sedentary-stand-recorded",
+      ({ payload }) => {
+        if (!active) return;
+        const at = payload?.lastBreakAt ?? Date.now();
+        if (!Number.isFinite(at) || at <= 0) return;
+        applyBreak(at, payload?.day);
+      },
+      { target: "island" },
+    )
+      .then((dispose) => {
+        if (active) unlisten = dispose;
+        else dispose();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
   useEffect(() => {
     let active = true;
     void Promise.all([loadSedentarySettings(), loadSedentaryProgress()]).then(
       ([stored, progress]) => {
         if (!active) return;
-        sedentaryRef.current = stored;
-        setSedentary(stored);
+        if (!receivedSettings.current) {
+          sedentaryRef.current = stored;
+          setSedentary(stored);
+        }
+        // A stand may already have arrived while startup was reading storage.
+        if (progressDayRef.current !== null) return;
         lastBreakRef.current = progress.lastBreakAt;
         progressDayRef.current = progress.day;
         setLastBreakAt(progress.lastBreakAt);
@@ -91,6 +125,7 @@ export function useIslandSedentary(
     void listen<unknown>("sedentary-changed", ({ payload }) => {
       const next = parseSedentarySettings(payload);
       if (next && active) {
+        receivedSettings.current = true;
         sedentaryRef.current = next;
         setSedentary(next);
       }
@@ -157,12 +192,7 @@ export function useIslandSedentary(
     try {
       await recordStand();
       const at = Date.now();
-      lastBreakRef.current = at;
-      progressDayRef.current = localDay(at);
-      setLastBreakAt(at);
-      lastReminderRef.current = at;
-      snoozedUntilRef.current = null;
-      setSedentaryReminder(false);
+      applyBreak(at);
       setSedentaryAdded((count) => count + 1);
       setSedentaryLoggedAt(at);
       void saveSedentaryProgress({ day: localDay(at), lastBreakAt: at });
@@ -182,12 +212,12 @@ export function useIslandSedentary(
     over: boolean;
     reached: boolean;
   } | null {
-    if (!sedentaryRef.current.enabled) return null;
-    const minutes = sittingMinutes(lastBreakRef.current, now);
+    if (!sedentary.enabled) return null;
+    const minutes = sittingMinutes(lastBreakAt, now);
     return {
       minutes,
-      over: minutes >= sedentaryRef.current.reminderMinutes,
-      reached: todayBreaks >= sedentaryRef.current.goalBreaks,
+      over: minutes >= sedentary.reminderMinutes,
+      reached: todayBreaks >= sedentary.goalBreaks,
     };
   }
   return {

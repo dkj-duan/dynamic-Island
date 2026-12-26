@@ -38,18 +38,19 @@ const tauriConfPath = path.join(root, "src-tauri", "tauri.conf.json");
 const tauriConf = JSON.parse(readFileSync(tauriConfPath, "utf8"));
 const productName = tauriConf.productName ?? "app";
 
-/** Stops a running dev session: it locks the cargo build dir and port 1420. */
+/** Stops a running dev session for this repo: it locks the cargo build dir and port 1420. */
 function stopDevSession() {
-  console.log("• 停止正在运行的 dev 会话（如有）…");
+  console.log("• 停止当前仓库正在运行的 dev 会话（如有）…");
+  const escapedRoot = root.replace(/'/g, "''");
   spawnSync(
     "powershell",
     [
       "-NoProfile",
       "-Command",
       [
-        "Get-Process dynamic-island,cargo -ErrorAction SilentlyContinue | Stop-Process -Force",
-        "(Get-NetTCPConnection -LocalPort 1420 -State Listen -ErrorAction SilentlyContinue)" +
-          ".OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force }",
+        `$repo = '${escapedRoot}'`,
+        "Get-CimInstance Win32_Process -Filter \"Name = 'dynamic-island.exe' OR Name = 'cargo.exe'\" -ErrorAction SilentlyContinue | Where-Object { ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) -or ($_.CommandLine -and $_.CommandLine.IndexOf($repo, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        "(Get-NetTCPConnection -LocalPort 1420 -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }",
       ].join("; "),
     ],
     { stdio: "inherit", shell: true },

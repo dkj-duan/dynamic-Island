@@ -57,6 +57,7 @@ impl Write for BoundedStream {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailAccount {
+    name: String,
     id: String,
     email: String,
     host: String,
@@ -93,10 +94,55 @@ pub struct MailNotice {
 }
 #[derive(Default)]
 pub struct MailMonitor {
-    running: Mutex<HashSet<String>>,
+    generation: AtomicUsize,
+    running: Mutex<HashSet<(usize, String)>>,
     status: Mutex<HashMap<String, String>>,
     /// Keeping the TLS session alive avoids a login round-trip every check.
     sessions: Mutex<HashMap<String, CachedSession>>,
+}
+impl MailMonitor {
+    // Call under the storage lock so no old poll can publish into the new directory.
+    pub fn clear_cache(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn finish_poll(
+        &self,
+        db: &rusqlite::Connection,
+        id: &str,
+        generation: usize,
+        success: bool,
+    ) -> Result<bool, String> {
+        if self.generation.load(Ordering::SeqCst) != generation
+            || !db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mail_accounts WHERE id=?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        let text = if success {
+            "检查正常"
+        } else {
+            "检查失败，请检查网络和授权码"
+        };
+        self.status
+            .lock()
+            .map_err(|e| e.to_string())?
+            .insert(id.to_string(), text.into());
+        Ok(true)
+    }
 }
 struct CachedSession {
     session: imap::Session<BoundedStream>,
@@ -104,12 +150,12 @@ struct CachedSession {
 }
 struct Flight<'a> {
     monitor: &'a MailMonitor,
-    id: String,
+    key: (usize, String),
 }
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         if let Ok(mut set) = self.monitor.running.lock() {
-            set.remove(&self.id);
+            set.remove(&self.key);
         }
     }
 }
@@ -118,6 +164,16 @@ impl Drop for Flight<'_> {
 fn credential(id: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new("com.dynamicisland.mail", id)
         .map_err(|_| "无法访问 Windows 凭据管理器".into())
+}
+
+fn allowed_imap_address(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && match ip {
+            std::net::IpAddr::V4(v4) => !v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        }
 }
 
 fn connect(
@@ -129,6 +185,7 @@ fn connect(
     let fail = || "无法连接或登录邮箱，请检查 IMAP 服务器、端口和授权码".to_string();
     let addresses = (host, port).to_socket_addrs().map_err(|_| fail())?;
     let stream = addresses
+        .filter(|addr| allowed_imap_address(addr.ip()))
         .take(3)
         .find_map(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(6)).ok())
         .ok_or_else(fail)?;
@@ -158,8 +215,8 @@ fn connect(
     Ok((session, budget))
 }
 
-// IMAP ID is valid before authentication. The stable IMAP parser cannot
-// decode NetEase's untagged ID response, so consume this extension separately.
+// Keep the NetEase pre-authentication ID exchange separate from LOGIN.
+// Consume its untagged response before handing the stream to the client.
 fn netease_greeting_and_id<T: Read + Write>(stream: &mut T) -> io::Result<Vec<u8>> {
     fn line<T: Read>(stream: &mut T) -> io::Result<Vec<u8>> {
         let mut result = Vec::new();
@@ -203,7 +260,7 @@ fn netease_greeting_and_id<T: Read + Write>(stream: &mut T) -> io::Result<Vec<u8
     ))
 }
 
-fn validate(input: &MailInput) -> Result<(), String> {
+fn validate_target(input: &MailInput) -> Result<(), String> {
     if input.email.len() > 254
         || !input.email.contains('@')
         || input
@@ -214,6 +271,11 @@ fn validate(input: &MailInput) -> Result<(), String> {
         return Err("请输入有效邮箱地址".into());
     }
     if input.host.is_empty()
+        || input
+            .host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost")
+        || input.host.parse().is_ok_and(|ip| !allowed_imap_address(ip))
         || input.host.len() > 253
         || !input
             .host
@@ -223,6 +285,11 @@ fn validate(input: &MailInput) -> Result<(), String> {
     {
         return Err("请输入有效的 IMAP 服务器和端口".into());
     }
+    Ok(())
+}
+
+fn validate(input: &MailInput) -> Result<(), String> {
+    validate_target(input)?;
     if input.secret.is_empty()
         || input.secret.len() > 1024
         || input.secret.chars().any(char::is_control)
@@ -245,11 +312,12 @@ pub fn list_mail_accounts(storage: State<'_, Storage>) -> Result<Vec<MailAccount
     let db = storage.0.lock().map_err(|e| e.to_string())?;
     let mut stmt = db
         .connection
-        .prepare("SELECT id,email,host,port FROM mail_accounts ORDER BY rowid")
+        .prepare("SELECT id,email,host,port,name FROM mail_accounts ORDER BY rowid")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
             Ok(MailAccount {
+                name: row.get(4)?,
                 id: row.get(0)?,
                 email: row.get(1)?,
                 host: row.get(2)?,
@@ -312,6 +380,7 @@ fn add_account(app: &tauri::AppHandle, input: MailInput) -> Result<MailAccount, 
         };
         let _ = session.logout();
         let account = MailAccount {
+            name: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             email,
             host,
@@ -345,6 +414,188 @@ fn add_account(app: &tauri::AppHandle, input: MailInput) -> Result<MailAccount, 
 }
 
 #[tauri::command]
+pub async fn test_mail_account(
+    window: tauri::WebviewWindow,
+    address: String,
+    host: String,
+    port: u16,
+    password: String,
+) -> Result<String, String> {
+    require_window(&window, "main")?;
+    let input = MailInput {
+        email: address,
+        host: host.to_ascii_lowercase(),
+        port,
+        secret: password,
+    };
+    validate(&input)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let secret = zeroize::Zeroizing::new(input.secret);
+        let (mut session, _budget) = connect(&input.email, &input.host, input.port, &secret)?;
+        let result = session.examine("INBOX").map_err(|_| "无法读取收件箱");
+        let logout = session.logout().map_err(|_| "无法正常退出邮箱");
+        result?;
+        logout?;
+        Ok("连接成功，已验证收件箱只读访问权限".into())
+    })
+    .await
+    .map_err(|_| "邮箱连接任务失败")?
+}
+
+#[tauri::command]
+pub async fn update_mail_account(
+    window: tauri::WebviewWindow,
+    id: String,
+    name: String,
+    address: String,
+    host: String,
+    port: u16,
+    password: Option<String>,
+) -> Result<MailAccount, String> {
+    require_window(&window, "main")?;
+    let name = name.trim().to_owned();
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("邮箱名称无效".into());
+    }
+    let input = MailInput {
+        email: address,
+        host: host.to_ascii_lowercase(),
+        port,
+        secret: password.unwrap_or_default(),
+    };
+    if input.secret.is_empty() {
+        validate_target(&input)?
+    } else {
+        validate(&input)?
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            edit_account(
+                &window.state::<Storage>(),
+                &window.state::<MailMonitor>(),
+                id,
+                name,
+                input,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (window, id, name, input);
+            Err("邮箱凭据目前仅支持 Windows".into())
+        }
+    })
+    .await
+    .map_err(|_| "邮箱更新任务失败")?
+}
+
+#[cfg(any(windows, test))]
+fn check_mail_binding(
+    previous: &(String, String, u16),
+    account: &MailAccount,
+    has_password: bool,
+) -> Result<bool, String> {
+    let changed =
+        previous.0 != account.email || previous.1 != account.host || previous.2 != account.port;
+    if changed && !has_password {
+        return Err("更换邮箱地址、服务器或端口时请重新输入授权码".into());
+    }
+    Ok(changed)
+}
+
+#[cfg(windows)]
+fn edit_account(
+    storage: &Storage,
+    monitor: &MailMonitor,
+    id: String,
+    name: String,
+    input: MailInput,
+) -> Result<MailAccount, String> {
+    use zeroize::Zeroizing;
+    let password = Zeroizing::new(input.secret);
+    let account = MailAccount {
+        id,
+        name,
+        email: input.email,
+        host: input.host,
+        port: input.port,
+    };
+    let mut db = storage.0.lock().map_err(|_| "数据暂不可用")?;
+    let tx = db.connection.transaction().map_err(|_| "无法更新邮箱")?;
+    let old: (String, String, u16) = tx
+        .query_row(
+            "SELECT email,host,port FROM mail_accounts WHERE id=?1",
+            [&account.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| "无法读取邮箱")?
+        .ok_or("邮箱账户不存在")?;
+    let changed = check_mail_binding(&old, &account, !password.is_empty())?;
+    // A new mailbox starts at its newest UID on the next read-only poll.
+    tx.execute(
+        "UPDATE mail_accounts SET name=?1,email=?2,host=?3,port=?4,
+        uid_validity=CASE WHEN ?5 THEN 0 ELSE uid_validity END,
+        last_uid=CASE WHEN ?5 THEN 0 ELSE last_uid END WHERE id=?6",
+        params![
+            account.name,
+            account.email,
+            account.host,
+            account.port,
+            changed,
+            account.id
+        ],
+    )
+    .map_err(|_| "无法保存邮箱账户，可能已添加相同账户")?;
+    let rollback = if !password.is_empty() {
+        let entry = credential(&account.id)?;
+        let previous = match entry.get_password() {
+            Ok(raw) => Some(Zeroizing::new(raw)),
+            Err(keyring::Error::NoEntry) => None,
+            Err(_) => return Err("无法读取邮箱授权码".into()),
+        };
+        let encoded = Zeroizing::new(
+            serde_json::to_string(&CredentialRef {
+                email: &account.email,
+                host: &account.host,
+                port: account.port,
+                secret: &password,
+            })
+            .map_err(|_| "无法保存邮箱授权码")?,
+        );
+        entry
+            .set_password(&encoded)
+            .map_err(|_| "无法保存邮箱授权码")?;
+        Some((entry, previous))
+    } else {
+        None
+    };
+    if tx.commit().is_err() {
+        if let Some((entry, previous)) = rollback {
+            match previous {
+                Some(saved) => entry.set_password(&saved),
+                None => entry.delete_credential(),
+            }
+            .map_err(|_| "保存失败，原授权码未能恢复，请重新输入")?;
+        }
+        return Err("无法保存邮箱账户".into());
+    }
+    // In-flight polls must not put their old authenticated sessions back.
+    monitor.generation.fetch_add(1, Ordering::SeqCst);
+    monitor
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account.id);
+    monitor
+        .status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account.id);
+    Ok(account)
+}
+
+#[tauri::command]
 pub fn remove_mail_account(
     window: tauri::WebviewWindow,
     storage: State<'_, Storage>,
@@ -360,6 +611,16 @@ pub fn remove_mail_account(
         db.connection
             .execute("DELETE FROM mail_accounts WHERE id=?1", [&id])
             .map_err(|e| e.to_string())?;
+        monitor
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        monitor
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
     #[cfg(target_os = "windows")]
     {
@@ -369,12 +630,6 @@ pub fn remove_mail_account(
         {
             return Err("账户已删除，但授权码清理失败".into());
         }
-    }
-    if let Ok(mut states) = monitor.status.lock() {
-        states.remove(&id);
-    }
-    if let Ok(mut sessions) = monitor.sessions.lock() {
-        sessions.remove(&id);
     }
     Ok(())
 }
@@ -392,44 +647,69 @@ pub async fn poll_mail(
 }
 
 fn poll_account(app: &tauri::AppHandle, id: &str) -> Result<Vec<MailNotice>, String> {
-    let result = poll_account_inner(app, id);
     let monitor = app.state::<MailMonitor>();
-    if let Ok(mut states) = monitor.status.lock() {
-        states.insert(
-            id.to_string(),
-            if result.is_ok() {
-                "检查正常".into()
-            } else {
-                "检查失败，请检查网络和授权码".into()
-            },
-        );
+    let storage = app.state::<Storage>();
+    let generation = monitor.generation.load(Ordering::SeqCst);
+    let key = (generation, id.to_string());
+    if !monitor
+        .running
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(key.clone())
+    {
+        return Ok(vec![]);
+    }
+    let _flight = Flight {
+        monitor: &monitor,
+        key,
+    };
+    let result = poll_account_inner(&storage, &monitor, id, generation);
+    let db = storage.0.lock().map_err(|e| e.to_string())?;
+    if !monitor.finish_poll(&db.connection, id, generation, result.is_ok())? {
+        return Ok(vec![]);
     }
     result
 }
 
-fn poll_account_inner(app: &tauri::AppHandle, id: &str) -> Result<Vec<MailNotice>, String> {
+fn poll_account_inner(
+    storage: &Storage,
+    monitor: &MailMonitor,
+    id: &str,
+    generation: usize,
+) -> Result<Vec<MailNotice>, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, id);
+        let _ = (storage, monitor, id, generation);
         return Err("邮箱凭据目前仅支持 Windows".into());
     }
     #[cfg(target_os = "windows")]
     {
-        let monitor = app.state::<MailMonitor>();
-        {
-            let mut running = monitor.running.lock().map_err(|e| e.to_string())?;
-            if !running.insert(id.to_string()) {
+        let (account, old_validity, last_uid, mut cached) = {
+            let db = storage.0.lock().map_err(|e| e.to_string())?;
+            if generation != monitor.generation.load(Ordering::SeqCst) {
                 return Ok(vec![]);
             }
-        }
-        let _flight = Flight {
-            monitor: &monitor,
-            id: id.to_string(),
-        };
-        let storage = app.state::<Storage>();
-        let (account, old_validity, last_uid): (MailAccount, u32, u32) = {
-            let db = storage.0.lock().map_err(|e| e.to_string())?;
-            db.connection.query_row("SELECT id,email,host,port,uid_validity,last_uid FROM mail_accounts WHERE id=?1", [id], |row| Ok((MailAccount { id: row.get(0)?, email: row.get(1)?, host: row.get(2)?, port: row.get(3)? }, row.get(4)?, row.get(5)?))).optional().map_err(|e| e.to_string())?.ok_or("邮箱账户不存在")?
+            let (account, validity, last_uid): (MailAccount, u32, u32) = db.connection
+                .query_row(
+                    "SELECT id,email,host,port,uid_validity,last_uid,name FROM mail_accounts WHERE id=?1",
+                    [id],
+                    |row| Ok((MailAccount {
+                        name: row.get(6)?,
+                        id: row.get(0)?,
+                        email: row.get(1)?,
+                        host: row.get(2)?,
+                        port: row.get(3)?,
+                    }, row.get(4)?, row.get(5)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or("邮箱账户不存在")?;
+            let cached = monitor
+                .sessions
+                .lock()
+                .map_err(|e| e.to_string())?
+                .remove(id);
+            (account, validity, last_uid, cached)
         };
         let encoded = zeroize::Zeroizing::new(
             credential(id)?
@@ -445,19 +725,10 @@ fn poll_account_inner(app: &tauri::AppHandle, id: &str) -> Result<Vec<MailNotice
         {
             return Err("邮箱配置与授权码不匹配，请重新添加邮箱".into());
         }
-        for attempt in 0..2 {
+        for _ in 0..2 {
             // Reuse the cached TLS session; a dead connection gets one retry.
-            let cached = if attempt == 0 {
-                monitor
-                    .sessions
-                    .lock()
-                    .ok()
-                    .and_then(|mut sessions| sessions.remove(id))
-            } else {
-                None
-            };
             let reused = cached.is_some();
-            let (mut session, budget) = match cached {
+            let (mut session, budget) = match cached.take() {
                 Some(entry) => {
                     entry.budget.store(RESPONSE_BUDGET, Ordering::Relaxed);
                     (entry.session, entry.budget)
@@ -487,18 +758,16 @@ fn poll_account_inner(app: &tauri::AppHandle, id: &str) -> Result<Vec<MailNotice
             })();
             match scanned {
                 Ok((validity, newest, notices)) => {
-                    if let Ok(mut sessions) = monitor.sessions.lock() {
-                        sessions.insert(id.to_string(), CachedSession { session, budget });
-                    }
                     let db = storage.0.lock().map_err(|e| e.to_string())?;
+                    if generation != monitor.generation.load(Ordering::SeqCst) {
+                        return Ok(vec![]);
+                    }
                     let updated = db.connection.execute("UPDATE mail_accounts SET uid_validity=?1,last_uid=?2 WHERE id=?3 AND uid_validity=?4 AND last_uid=?5", params![validity, newest, id, old_validity, last_uid]).map_err(|e| e.to_string())?;
                     if updated == 0 {
-                        // The account was deleted while this poll was in
-                        // flight; drop the session this poll just cached.
-                        if let Ok(mut sessions) = monitor.sessions.lock() {
-                            sessions.remove(id);
-                        }
                         return Ok(vec![]);
+                    }
+                    if let Ok(mut sessions) = monitor.sessions.lock() {
+                        sessions.insert(id.to_string(), CachedSession { session, budget });
                     }
                     return Ok(notices);
                 }
@@ -775,8 +1044,81 @@ pub fn copy_mail_code(window: tauri::WebviewWindow, code: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::{
-        MailAccount, append_text, extract_code, netease_greeting_and_id, scan_new_messages,
+        MailAccount, MailMonitor, allowed_imap_address, append_text, extract_code,
+        netease_greeting_and_id, scan_new_messages,
     };
+    #[test]
+    fn imap_rejects_local_targets_including_mapped_ipv4() {
+        for ip in [
+            "0.0.0.0",
+            "127.1.2.3",
+            "169.254.169.254",
+            "::",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.1.1",
+        ] {
+            assert!(!allowed_imap_address(ip.parse().unwrap()));
+        }
+        for ip in ["203.0.113.1", "2001:db8::1"] {
+            assert!(allowed_imap_address(ip.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn renames_keep_credentials_but_changed_mail_targets_require_new_input() {
+        let old = (
+            "a@example.org".to_string(),
+            "imap.example.org".to_string(),
+            993,
+        );
+        let account = super::MailAccount {
+            id: "id".into(),
+            name: "renamed".into(),
+            email: old.0.clone(),
+            host: old.1.clone(),
+            port: old.2,
+        };
+        assert_eq!(super::check_mail_binding(&old, &account, false), Ok(false));
+        for changed in [
+            super::MailAccount {
+                email: "b@example.org".into(),
+                ..account.clone()
+            },
+            super::MailAccount {
+                host: "other.example.org".into(),
+                ..account.clone()
+            },
+            super::MailAccount {
+                port: 994,
+                ..account.clone()
+            },
+        ] {
+            assert!(super::check_mail_binding(&old, &changed, false).is_err());
+            assert_eq!(super::check_mail_binding(&old, &changed, true), Ok(true));
+        }
+    }
+
+    #[test]
+    fn stale_polls_cannot_publish_after_removal_or_directory_switch() {
+        let monitor = MailMonitor::default();
+        let storage = crate::storage::memory_storage();
+        let db = storage.0.lock().unwrap();
+        let conn = &db.connection;
+        conn.execute(
+            "INSERT INTO mail_accounts(id,email,host,port,uid_validity,last_uid) VALUES ('test','a@example.org','imap.example.org',993,1,1)",
+            [],
+        )
+        .unwrap();
+        assert!(monitor.finish_poll(conn, "test", 0, true).unwrap());
+        monitor.clear_cache();
+        assert!(!monitor.finish_poll(conn, "test", 0, false).unwrap());
+        conn.execute("DELETE FROM mail_accounts", []).unwrap();
+        assert!(!monitor.finish_poll(conn, "test", 1, true).unwrap());
+        assert!(monitor.status.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn extracts_code_from_multiline_mail_with_duration() {
         let text = "您好，欢迎使用「即时设计」\n以下是您的验证码，此验证码 15 分钟内有效\n190334";
@@ -855,6 +1197,7 @@ mod tests {
             .ok()
             .unwrap();
         let account = MailAccount {
+            name: String::new(),
             id: "test".into(),
             email: "user@example.com".into(),
             host: "imap.example.com".into(),

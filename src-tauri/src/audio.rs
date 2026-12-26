@@ -4,6 +4,9 @@
 //! IPolicyConfig interface (the same path the Windows Sound settings use);
 //! every failure is reported instead of silently pretending it switched.
 
+pub(crate) use imp::{adjust_volume, toggle_mic};
+#[cfg(windows)]
+pub(crate) use imp::{microphone_status, output_status};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -124,6 +127,93 @@ mod imp {
         }
     }
 
+    fn default_endpoint(flow: EDataFlow) -> Result<IMMDevice, String> {
+        let devices = enumerator()?;
+        unsafe {
+            devices
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .or_else(|_| devices.GetDefaultAudioEndpoint(flow, eCommunications))
+                .map_err(|_| "找不到默认音频设备".into())
+        }
+    }
+
+    fn capture_active(device: &IMMDevice) -> Option<bool> {
+        use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionManager2};
+        unsafe {
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).ok()?;
+            let sessions = manager.GetSessionEnumerator().ok()?;
+            let mut complete = true;
+            for i in 0..sessions.GetCount().ok()? {
+                match sessions
+                    .GetSession(i)
+                    .and_then(|session| session.GetState())
+                {
+                    Ok(state) if state == AudioSessionStateActive => return Some(true),
+                    Ok(_) => (),
+                    Err(_) => complete = false,
+                }
+            }
+            complete.then_some(false)
+        }
+    }
+
+    pub fn microphone_status() -> (Option<bool>, Option<bool>) {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        with_com(|| unsafe {
+            let device = default_endpoint(eCapture)?;
+            let muted = device
+                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                .and_then(|ep| ep.GetMute())
+                .ok()
+                .map(|v| v.as_bool());
+            Ok((muted, capture_active(&device)))
+        })
+        .unwrap_or_default()
+    }
+
+    fn with_endpoint_volume<T>(
+        flow: EDataFlow,
+        change: impl FnOnce(
+            &windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume,
+        ) -> windows::core::Result<T>,
+    ) -> Result<T, String> {
+        with_com(|| unsafe {
+            let ep = default_endpoint(flow)?
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|_| "无法访问音频端点")?;
+            change(&ep).map_err(|_| "无法调整音频设备".into())
+        })
+    }
+
+    pub fn output_status() -> Option<(u8, bool)> {
+        with_endpoint_volume(eRender, |ep| unsafe {
+            Ok((
+                (ep.GetMasterVolumeLevelScalar()?.clamp(0.0, 1.0) * 100.0).round() as u8,
+                ep.GetMute()?.as_bool(),
+            ))
+        })
+        .ok()
+    }
+
+    pub fn toggle_mic() -> Result<bool, String> {
+        with_endpoint_volume(eCapture, |ep| unsafe {
+            ep.SetMute(!ep.GetMute()?.as_bool(), std::ptr::null())?;
+            Ok(ep.GetMute()?.as_bool())
+        })
+    }
+
+    pub fn adjust_volume(delta: i32) -> Result<u8, String> {
+        with_endpoint_volume(eRender, |ep| unsafe {
+            let level = ep.GetMasterVolumeLevelScalar()?;
+            let target = (level + delta.clamp(-25, 25) as f32 / 100.0).clamp(0.0, 1.0);
+            ep.SetMasterVolumeLevelScalar(target, std::ptr::null())?;
+            if delta > 0 && ep.GetMute()?.as_bool() {
+                ep.SetMute(false, std::ptr::null())?;
+            }
+            Ok((ep.GetMasterVolumeLevelScalar()?.clamp(0.0, 1.0) * 100.0).round() as u8)
+        })
+    }
+
     fn endpoint_id(device: &IMMDevice) -> Result<String, String> {
         unsafe {
             let raw = device.GetId().map_err(|error| error.to_string())?;
@@ -200,20 +290,15 @@ mod imp {
 
     pub fn default_device(direction: AudioDirection) -> Option<AudioDevice> {
         with_com(|| {
-            let enumerator = enumerator()?;
             let flow = if direction == AudioDirection::Input {
                 eCapture
             } else {
                 eRender
             };
-            unsafe {
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(flow, eConsole)
-                    .map_err(|error| error.to_string())?;
-                let mut info = describe(&device, direction)?;
-                info.is_default = true;
-                Ok(info)
-            }
+            let device = default_endpoint(flow)?;
+            let mut info = describe(&device, direction)?;
+            info.is_default = true;
+            Ok(info)
         })
         .ok()
     }
@@ -244,6 +329,13 @@ mod imp {
 
     pub fn default_device(_direction: AudioDirection) -> Option<AudioDevice> {
         None
+    }
+
+    pub fn toggle_mic() -> Result<bool, String> {
+        Err("仅支持 Windows".into())
+    }
+    pub fn adjust_volume(_: i32) -> Result<u8, String> {
+        Err("仅支持 Windows".into())
     }
 
     pub fn set_default(_device_id: &str) -> Result<(), String> {

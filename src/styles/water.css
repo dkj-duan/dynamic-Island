@@ -157,14 +157,33 @@
 }
 
 /* —— Water droplet accents —— */
+.water-page {
+  --health-color: #419fee;
+}
+
 .settings-water-glass-wrap {
   position: relative;
 }
 
+.settings-water-glass-wrap .water-glass-settings {
+  width: min(86px, 84%);
+  height: auto;
+  aspect-ratio: 104 / 123;
+}
+
+.water-page .settings-water-progress {
+  background: color-mix(
+    in srgb,
+    var(--health-color) 14%,
+    var(--settings-muted-surface)
+  );
+  height: 6px;
+}
+
 .settings-water-drop {
   position: absolute;
-  top: -12px;
-  right: -10px;
+  top: 4%;
+  left: min(calc(50% + 31px), calc(100% - 28px));
   width: 28px;
   height: 28px;
   object-fit: contain;
@@ -212,6 +231,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .water-glass-settings .water-glass-fill,
+  .water-page .settings-water-progress span {
+    transition: none;
+  }
+
   .water-glass-surface,
   .water-glass-fill::after,
   .settings-water-drop,

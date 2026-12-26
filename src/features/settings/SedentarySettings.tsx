@@ -1,10 +1,11 @@
 import {
+  Alert,
   App,
   Button,
   Card,
   Col,
   Form,
-  Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Row,
@@ -13,10 +14,15 @@ import {
   Switch,
   Typography,
 } from "antd";
-import { SettingOutlined } from "@ant-design/icons";
+import {
+  BellOutlined,
+  ClockCircleOutlined,
+  SettingOutlined,
+} from "@ant-design/icons";
 import { useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
+import { localDay } from "../../domain/pomodoro";
 import { dailyValues, recentDays, statForDay } from "../../domain/dailyStats";
 import {
   defaultSedentarySettings,
@@ -28,11 +34,12 @@ import {
   type SedentarySettings as SedentarySettingsValue,
 } from "../../domain/sedentary";
 import {
-  loadSedentaryProgress,
-  loadSedentarySettings,
+  loadSedentaryProgressStrict,
+  loadSedentarySettingsStrict,
   recordStand,
   resetSedentary,
   saveSedentarySettings,
+  saveSedentaryProgress,
 } from "../../services/sedentaryRepository";
 import { useDailyStats } from "../stats/useDailyStats";
 import { DailyChart } from "../stats/DailyChart";
@@ -57,8 +64,15 @@ export function SedentarySettings() {
   const [settings, setSettings] = useState<SedentarySettingsValue>(
     defaultSedentarySettings,
   );
+  const [draft, setDraft] = useState<{
+    [K in keyof SedentarySettingsValue]: SedentarySettingsValue[K] | null;
+  }>(settings);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [standStatus, setStandStatus] = useState("");
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
+  const ready = loadStatus === "ready";
   const [busy, setBusy] = useState(false);
   const [lastBreakAt, setLastBreakAt] = useState(() => Date.now());
   // A slow tick keeps the ring honest while the page stays open.
@@ -70,14 +84,20 @@ export function SedentarySettings() {
 
   useEffect(() => {
     let active = true;
-    void Promise.all([loadSedentarySettings(), loadSedentaryProgress()]).then(
-      ([stored, progress]) => {
+    void Promise.all([
+      loadSedentarySettingsStrict(),
+      loadSedentaryProgressStrict(),
+    ])
+      .then(([stored, progress]) => {
         if (!active) return;
         setSettings(stored);
         setLastBreakAt(progress.lastBreakAt);
         setNow(Date.now());
-      },
-    );
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (active) setLoadStatus("error");
+      });
     return () => {
       active = false;
     };
@@ -85,10 +105,10 @@ export function SedentarySettings() {
 
   const todayBreaks = statForDay(stats, today)?.sedentaryBreaks ?? 0;
   const sitting = sittingMinutes(lastBreakAt, now);
-  const percent = Math.min(
-    100,
-    Math.round((sitting / settings.reminderMinutes) * 100),
-  );
+  const percent =
+    settings.reminderMinutes > 0
+      ? Math.min(100, Math.round((sitting / settings.reminderMinutes) * 100))
+      : 0;
   const tone = sedentaryTone(lastBreakAt, now, settings.reminderMinutes);
   const toneColor = sedentaryToneColors[tone];
   const values = dailyValues(
@@ -106,10 +126,15 @@ export function SedentarySettings() {
   async function stand() {
     try {
       setStandStatus("");
-      await recordStand();
       const at = Date.now();
+      await recordStand(at);
+      const progress = { day: localDay(at), lastBreakAt: at };
       setLastBreakAt(at);
       setNow(at);
+      await Promise.all([
+        saveSedentaryProgress(progress),
+        emitTo("island", "sedentary-stand-recorded", progress),
+      ]);
       message.success(t("已记录起身"));
     } catch (error) {
       setStandStatus(String(error));
@@ -118,9 +143,10 @@ export function SedentarySettings() {
   }
 
   async function save() {
+    if (!ready || !desktop || busy) return;
     const parsed = parseSedentarySettings({
       version: sedentaryVersion,
-      ...settings,
+      ...draft,
     });
     if (!parsed) {
       message.error(t("久坐设置超出允许范围，未保存"));
@@ -129,6 +155,7 @@ export function SedentarySettings() {
     setBusy(true);
     try {
       await saveSedentarySettings(parsed);
+      setSettings(parsed);
       await emitTo("island", "sedentary-changed", {
         version: sedentaryVersion,
         ...parsed,
@@ -151,19 +178,24 @@ export function SedentarySettings() {
     }
   }
 
+  if (loadStatus === "error") {
+    return (
+      <Alert
+        type="error"
+        showIcon
+        title={t(
+          "无法读取已保存的设置。为保护原有数据，已禁用保存。请重新打开此页再试。",
+        )}
+      />
+    );
+  }
+  if (!ready) return <Typography.Text>{t("正在读取设置…")}</Typography.Text>;
+
   return (
-    <div className="antd-stack is-fill">
+    <div className="antd-stack is-fill settings-detail health-page sedentary-page">
       <Card className="antd-plain-card">
-        <Button
-          className="antd-hero-settings"
-          type="text"
-          icon={<SettingOutlined />}
-          aria-label={t("久坐提醒设置")}
-          title={t("久坐提醒设置")}
-          onClick={() => setSettingsOpen(true)}
-        />
-        <div className="settings-sedentary-hero">
-          <div className="settings-sedentary-ring-wrap">
+        <div className="health-hero">
+          <div className="health-art settings-sedentary-ring-wrap">
             <StandRing
               percent={percent}
               tone={tone}
@@ -172,39 +204,70 @@ export function SedentarySettings() {
               art={sedentaryChair}
             />
           </div>
-          <div className="settings-sedentary-copy">
+          <div className="health-copy">
             <span className="settings-eyebrow">{t("今日起身")}</span>
-            <div className="settings-sedentary-value">
+            <div className="health-value">
               <strong>{todayBreaks}</strong>
               <span>
                 / {settings.goalBreaks} {t("次")}
               </span>
             </div>
-            <div className="settings-sedentary-meta">
-              <span style={{ color: toneColor }}>
+            <div className="health-meta">
+              <span
+                className="health-pill"
+                style={{
+                  color: `color-mix(in srgb, ${toneColor} 52%, var(--settings-text-strong))`,
+                }}
+              >
                 {t("已坐")} {sitting} {t("分钟")}
               </span>
-              <i aria-hidden="true" />
-              <span style={reached ? { color: toneColor } : undefined}>
+
+              <span className={reached ? "is-reached" : undefined}>
                 {reached
                   ? t("今日目标已完成")
                   : `${t("还差")} ${settings.goalBreaks - todayBreaks} ${t("次")}`}
               </span>
             </div>
+            <div className="health-actions">
+              <Button
+                type="primary"
+                disabled={!desktop}
+                onClick={() => void stand()}
+              >
+                {t("起身一下")}
+              </Button>
+              <Button
+                type="default"
+                icon={<SettingOutlined />}
+                aria-label={t("久坐提醒设置")}
+                title={t("久坐提醒设置")}
+                onClick={() => {
+                  setDraft(settings);
+                  setSettingsOpen(true);
+                }}
+              />
+              {standStatus && (
+                <Typography.Text
+                  type="warning"
+                  className="settings-water-status"
+                >
+                  {standStatus}
+                </Typography.Text>
+              )}
+            </div>
           </div>
-          <div className="settings-sedentary-actions">
-            <Button
-              type="primary"
-              disabled={!desktop}
-              onClick={() => void stand()}
-            >
-              {t("起身一下")}
-            </Button>
-            {standStatus && (
-              <Typography.Text type="warning" className="settings-water-status">
-                {standStatus}
-              </Typography.Text>
-            )}
+          <div className="health-chips">
+            <span title={t("提醒间隔（分钟）")}>
+              <BellOutlined />{" "}
+              {settings.enabled
+                ? `${settings.reminderMinutes} ${t("分钟")}`
+                : t("已关闭")}
+            </span>
+            <span title={t("提醒时段")}>
+              <ClockCircleOutlined />{" "}
+              {String(settings.activeStart).padStart(2, "0")}:00 –{" "}
+              {String(settings.activeEnd).padStart(2, "0")}:00
+            </span>
           </div>
         </div>
       </Card>
@@ -244,13 +307,18 @@ export function SedentarySettings() {
       </Section>
 
       <Modal
+        centered
+        className="detail-modal"
         open={settingsOpen}
         title={t("久坐提醒设置")}
         okText={t("保存")}
         cancelText={t("取消")}
         confirmLoading={busy}
+        okButtonProps={{ disabled: !desktop || !ready }}
         width={520}
-        onCancel={() => setSettingsOpen(false)}
+        onCancel={() => {
+          if (!busy) setSettingsOpen(false);
+        }}
         onOk={() => void save()}
         destroyOnHidden
         footer={(_, { OkBtn, CancelBtn }) => (
@@ -263,7 +331,7 @@ export function SedentarySettings() {
               okButtonProps={{ danger: true }}
               onConfirm={() => void resetToday()}
             >
-              <Button danger type="text">
+              <Button danger type="text" disabled={!desktop || busy}>
                 {t("重置今日起身")}
               </Button>
             </Popconfirm>
@@ -277,17 +345,16 @@ export function SedentarySettings() {
         <Form layout="vertical" requiredMark={false}>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item label={t("每日目标（次）")}>
-                <Input
-                  inputMode="numeric"
-                  maxLength={2}
+              <Form.Item label={t("每日目标（次）")} extra="1–50">
+                <InputNumber<number>
+                  min={1}
+                  max={50}
+                  precision={0}
+                  style={{ width: "100%" }}
                   disabled={!desktop}
-                  value={settings.goalBreaks}
-                  onChange={(event) =>
-                    setSettings((current) => ({
-                      ...current,
-                      goalBreaks: Number(event.target.value.replace(/\D/g, "")),
-                    }))
+                  value={draft.goalBreaks}
+                  onChange={(value) =>
+                    setDraft((current) => ({ ...current, goalBreaks: value }))
                   }
                 />
               </Form.Item>
@@ -295,19 +362,24 @@ export function SedentarySettings() {
             <Col span={12}>
               <Form.Item
                 label={t("久坐提醒间隔（分钟）")}
-                extra={t("连续静坐达到该时长后提醒，起身记录会重新计时。")}
+                extra={
+                  <>
+                    5–240 ·{" "}
+                    {t("连续静坐达到该时长后提醒，起身记录会重新计时。")}
+                  </>
+                }
               >
-                <Input
-                  inputMode="numeric"
-                  maxLength={3}
-                  disabled={!desktop || !settings.enabled}
-                  value={settings.reminderMinutes}
-                  onChange={(event) =>
-                    setSettings((current) => ({
+                <InputNumber<number>
+                  min={5}
+                  max={240}
+                  precision={0}
+                  style={{ width: "100%" }}
+                  disabled={!desktop || !draft.enabled}
+                  value={draft.reminderMinutes}
+                  onChange={(value) =>
+                    setDraft((current) => ({
                       ...current,
-                      reminderMinutes: Number(
-                        event.target.value.replace(/\D/g, ""),
-                      ),
+                      reminderMinutes: value,
                     }))
                   }
                 />
@@ -318,11 +390,11 @@ export function SedentarySettings() {
             <Col span={12}>
               <Form.Item label={t("提醒开始时间")}>
                 <Select
-                  value={String(settings.activeStart)}
-                  disabled={!desktop || !settings.enabled}
+                  value={String(draft.activeStart)}
+                  disabled={!desktop || !draft.enabled}
                   options={hourOptions(0, 23)}
                   onChange={(value) =>
-                    setSettings((current) => ({
+                    setDraft((current) => ({
                       ...current,
                       activeStart: Number(value),
                     }))
@@ -333,11 +405,11 @@ export function SedentarySettings() {
             <Col span={12}>
               <Form.Item label={t("提醒结束时间")}>
                 <Select
-                  value={String(settings.activeEnd)}
-                  disabled={!desktop || !settings.enabled}
+                  value={String(draft.activeEnd)}
+                  disabled={!desktop || !draft.enabled}
                   options={hourOptions(1, 24)}
                   onChange={(value) =>
-                    setSettings((current) => ({
+                    setDraft((current) => ({
                       ...current,
                       activeEnd: Number(value),
                     }))
@@ -356,10 +428,10 @@ export function SedentarySettings() {
               </span>
             </div>
             <Switch
-              checked={settings.enabled}
+              checked={!!draft.enabled}
               disabled={!desktop}
               onChange={(checked) =>
-                setSettings((current) => ({ ...current, enabled: checked }))
+                setDraft((current) => ({ ...current, enabled: checked }))
               }
             />
           </div>

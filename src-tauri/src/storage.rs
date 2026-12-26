@@ -1,3 +1,5 @@
+pub mod bundle;
+use crate::mail::MailMonitor;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,7 +11,7 @@ use std::{
 use tauri::{Emitter, Manager, State};
 
 const DB_NAME: &str = "dynamic-island.sqlite3";
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct Bootstrap {
@@ -48,6 +50,14 @@ fn initialize_connection(mut conn: Connection) -> Result<Connection, String> {
     if version > SCHEMA_VERSION {
         return Err("数据库版本高于当前应用，请升级应用".into());
     }
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if mode != "wal" && mode != "memory" {
+        return Err("无法启用数据库 WAL 日志".into());
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| e.to_string())?;
     if version == 0 {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL); CREATE TABLE mail_accounts (id TEXT PRIMARY KEY NOT NULL, email TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, uid_validity INTEGER NOT NULL, last_uid INTEGER NOT NULL, UNIQUE(email, host)); PRAGMA user_version = 2;").map_err(|e| e.to_string())?;
@@ -112,7 +122,27 @@ fn initialize_connection(mut conn: Connection) -> Result<Connection, String> {
         tx.execute_batch("ALTER TABLE daily_stats ADD COLUMN sedentary_breaks INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 5;").map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
+    if version < 6 {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch("ALTER TABLE mail_accounts ADD COLUMN name TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 6;").map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     Ok(conn)
+}
+
+fn checkpoint(conn: &Connection) -> Result<(), String> {
+    let busy: i32 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if busy != 0 {
+        return Err("数据库正在使用中，无法完成 WAL 检查点".into());
+    }
+    Ok(())
+}
+
+pub fn shutdown(storage: &Storage) -> Result<(), String> {
+    let db = storage.0.lock().map_err(|e| e.to_string())?;
+    checkpoint(&db.connection)
 }
 
 pub fn initialize(app: &tauri::AppHandle) -> Result<Storage, String> {
@@ -236,9 +266,31 @@ pub fn save_appearance(
     save_appearance_value(&db.connection, &value)
 }
 
+fn setting_json(value: &serde_json::Value) -> Result<String, String> {
+    const MAX_BYTES: usize = 64 * 1024;
+    // Bound serialization too, even for oversized ignored extension fields.
+    struct Limited(Vec<u8>);
+    impl std::io::Write for Limited {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_BYTES - self.0.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut json = Limited(Vec::new());
+    serde_json::to_writer(&mut json, value).map_err(|_| "设置数据超过 64 KiB，未保存")?;
+    String::from_utf8(json.0).map_err(|e| e.to_string())
+}
+
 fn save_appearance_value(conn: &Connection, value: &serde_json::Value) -> Result<(), String> {
+    let json = setting_json(value)?;
     validate_appearance(value)?;
-    conn.execute("INSERT INTO settings(key,value) VALUES ('appearance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![value.to_string()]).map_err(|e| e.to_string())?;
+    conn.execute("INSERT INTO settings(key,value) VALUES ('appearance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![json]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -253,14 +305,14 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
         .get("autoCollapseSeconds")
         .and_then(|v| v.as_f64())
         .filter(|v| {
-            if matches!(version, Some(21..=32)) {
+            if matches!(version, Some(21..=33)) {
                 (0.0..=60.0).contains(v) && (v * 10.0 - (v * 10.0).round()).abs() < 1e-8
             } else {
                 [0.0, 1.0, 3.0, 5.0, 10.0, 15.0].contains(v)
             }
         });
     let idle_widgets_valid = match version {
-        Some(8..=32) => value
+        Some(8..=33) => value
             .get("idleWidgets")
             .and_then(|v| v.as_array())
             .is_some_and(|items| {
@@ -287,7 +339,8 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
                                     | "waterTimer"
                                     | "countdown"
                                     | "sedentary"
-                            ) || (id == "mascot" && matches!(version, Some(11..=32))))
+                            ) || (id == "mascot" && matches!(version, Some(11..=33)))
+                                || (id == "perf" && version == Some(33)))
                                 && !seen.contains(&id) =>
                         {
                             seen.push(id);
@@ -313,25 +366,25 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
                         _ => false,
                     })
             }),
-        Some(5) => true,
+        Some(1..=5) => true,
         _ => false,
     };
     let lyrics_valid = match version {
-        Some(7..=32) => value
+        Some(7..=33) => value
             .get("islandLyrics")
             .and_then(|v| v.as_bool())
             .is_some(),
         _ => true,
     };
     let pomodoro_view_valid = match version {
-        Some(8..=32) => matches!(
+        Some(8..=33) => matches!(
             value.get("pomodoroView").and_then(|v| v.as_str()),
             Some("count" | "focus" | "cycle")
         ),
         _ => true,
     };
     let reminder_valid = match version {
-        Some(10..=32) => {
+        Some(10..=33) => {
             matches!(
                 value.get("reminderStyle").and_then(|v| v.as_str()),
                 Some("breathe" | "sweep" | "pulse" | "beam" | "none")
@@ -351,13 +404,13 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
         }
         _ => true,
     };
-    let shape_valid = !matches!(version, Some(12..=32))
+    let shape_valid = !matches!(version, Some(12..=33))
         || matches!(
             value.get("expandedShape").and_then(|v| v.as_str()),
             Some("classic" | "soft" | "asymmetric" | "oval" | "flat")
         );
     let idle_style_valid = match version {
-        Some(27 | 31 | 32) => matches!(
+        Some(27 | 31..=33) => matches!(
             value.get("idleStyle").and_then(|v| v.as_str()),
             Some("capsule" | "card" | "grouped" | "minimal")
         ),
@@ -368,7 +421,7 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
         _ => true,
     };
     let hotkeys_valid = match version {
-        Some(13..=32) => {
+        Some(13..=33) => {
             value.get("hotkeyFocus").is_some_and(hotkey_setting_valid)
                 && value.get("hotkeyWater").is_some_and(hotkey_setting_valid)
                 && value.get("hotkeyIsland").is_some_and(hotkey_setting_valid)
@@ -380,7 +433,7 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
         _ => true,
     };
     let notice_valid = match version {
-        Some(14..=32) => {
+        Some(14..=33) => {
             value
                 .get("noticeExpand")
                 .and_then(|v| v.as_bool())
@@ -468,6 +521,7 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
                 value.get("islandMascotPlacement").and_then(|v| v.as_str()),
                 Some("inline" | "peek" | "peek-center" | "peek-right")
             ))
+        || (version == Some(33) && !appearance_v33_valid(value))
         || !idle_style_valid
         || !shape_valid
         || !hotkeys_valid
@@ -476,22 +530,91 @@ fn validate_appearance(value: &serde_json::Value) -> Result<(), String> {
         || !lyrics_valid
         || !pomodoro_view_valid
         || !reminder_valid
-        || !matches!(
-            value.get("theme").and_then(|v| v.as_str()),
-            Some("system" | "light" | "dark")
-        )
-        || !matches!(
-            value.get("expandTrigger").and_then(|v| v.as_str()),
-            Some("click" | "hover")
-        )
-        || !matches!(language, Some("zh-CN" | "en-US"))
+        || (version >= Some(3)
+            && !matches!(
+                value.get("theme").and_then(|v| v.as_str()),
+                Some("system" | "light" | "dark")
+            ))
+        || (version >= Some(4)
+            && !matches!(
+                value.get("expandTrigger").and_then(|v| v.as_str()),
+                Some("click" | "hover")
+            ))
+        || (version >= Some(5) && !matches!(language, Some("zh-CN" | "en-US")))
         || scale.is_none()
-        || delay.is_none()
+        || (version != Some(1) && delay.is_none())
         || value.get("showClock").and_then(|v| v.as_bool()).is_none()
     {
         return Err("设置格式无效，未保存".into());
     }
     Ok(())
+}
+
+fn appearance_v33_valid(value: &serde_json::Value) -> bool {
+    const PAGES: [&str; 9] = [
+        "timer",
+        "music",
+        "mail",
+        "water",
+        "sedentary",
+        "ai",
+        "device",
+        "messages",
+        "notice",
+    ];
+    let valid_pages = |key: &str, hidden: bool| {
+        value[key].as_array().is_some_and(|items| {
+            let mut seen = std::collections::HashSet::new();
+            (if hidden {
+                items.len() < PAGES.len()
+            } else {
+                items.len() == PAGES.len()
+            }) && items.iter().all(|item| {
+                item.as_str()
+                    .is_some_and(|id| PAGES.contains(&id) && seen.insert(id))
+            })
+        })
+    };
+    valid_pages("islandPagesOrder", false)
+        && valid_pages("hiddenIslandPages", true)
+        && ["scrollVolumeEnabled", "soundEnabled", "dndEnabled"]
+            .iter()
+            .all(|key| value[*key].is_boolean())
+        && setting_number(value, "soundVolume", 0, 100)
+        && matches!(
+            value["whiteNoise"].as_str(),
+            Some("none" | "rain" | "pink" | "brown")
+        )
+        && value["statusNoticeFilters"]
+            .as_object()
+            .is_some_and(|filters| {
+                filters.len() == 5
+                    && ["volume", "brightness", "power", "bluetooth", "audioDevice"]
+                        .iter()
+                        .all(|key| filters.get(*key).is_some_and(serde_json::Value::is_boolean))
+            })
+        && value["notificationBlockedApps"]
+            .as_array()
+            .is_some_and(|apps| {
+                let mut seen = std::collections::HashSet::new();
+                apps.len() <= 32
+                    && apps.iter().all(|item| {
+                        item.as_str().is_some_and(|s| {
+                            s == s.trim()
+                                && !s.is_empty()
+                                && s.chars().count() <= 64
+                                && seen.insert(s.to_lowercase())
+                        })
+                    })
+            })
+        && value.get("targetMonitorId").is_some_and(|v| {
+            v.is_null()
+                || v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 128)
+        })
+        && ["hotkeyMicMute", "hotkeyDnd"]
+            .iter()
+            .all(|key| value.get(*key).is_some_and(hotkey_setting_valid))
 }
 
 /// Version 23 folds per-source message reminders into one map keyed by the
@@ -614,11 +737,12 @@ fn save_json_setting(
     key: &str,
     value: &serde_json::Value,
 ) -> Result<(), String> {
+    let json = setting_json(value)?;
     let db = storage.0.lock().map_err(|e| e.to_string())?;
     db.connection
         .execute(
             "INSERT INTO settings(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, value.to_string()],
+            params![key, json],
         )
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -644,14 +768,27 @@ fn validate_pomodoro(value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn valid_day(day: &str) -> bool {
-    day.len() == 10
-        && day.as_bytes().iter().enumerate().all(|(index, byte)| {
-            if index == 4 || index == 7 {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_digit()
-            }
+    if day.len() != 10
+        || !day.as_bytes().iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            _ => b.is_ascii_digit(),
         })
+    {
+        return false;
+    }
+    // ASCII and exact component widths were checked above.
+    let year = day[..4].parse::<u32>().unwrap();
+    let month = day[5..7].parse::<u32>().unwrap();
+    let day = day[8..].parse::<u32>().unwrap();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&day)
 }
 
 fn validate_pomodoro_progress(value: &serde_json::Value) -> Result<(), String> {
@@ -897,7 +1034,8 @@ fn valid_clock(text: &str) -> bool {
 
 fn validate_countdowns(value: &serde_json::Value) -> Result<(), String> {
     let record = value.as_object().ok_or("倒计时设置无效")?;
-    if record.get("version") != Some(&serde_json::json!(1)) {
+    let version = record.get("version").and_then(serde_json::Value::as_u64);
+    if !matches!(version, Some(1 | 2)) {
         return Err("倒计时设置版本无效".into());
     }
     let items = record
@@ -913,7 +1051,7 @@ fn validate_countdowns(value: &serde_json::Value) -> Result<(), String> {
         let id = entry
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty() && value.len() <= 64)
+            .filter(|value| !value.is_empty() && *value == value.trim() && value.len() <= 64)
             .ok_or("倒计时标识无效")?;
         let label = entry
             .get("label")
@@ -925,7 +1063,30 @@ fn validate_countdowns(value: &serde_json::Value) -> Result<(), String> {
         if ids.iter().any(|existing| existing == id) {
             return Err("倒计时标识重复".into());
         }
-        match entry.get("kind").and_then(serde_json::Value::as_str) {
+        let kind = entry.get("kind").and_then(serde_json::Value::as_str);
+        if version == Some(2)
+            && [
+                ("target", "targetTime"),
+                ("duration", "durationSeconds"),
+                ("date", "targetDate"),
+            ]
+            .iter()
+            .any(|(active, key)| {
+                kind != Some(*active) && !entry.get(*key).is_some_and(serde_json::Value::is_null)
+            })
+        {
+            return Err("倒计时字段冲突".into());
+        }
+        match kind {
+            Some("date") if version == Some(2) => {
+                if !entry
+                    .get("targetDate")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(valid_day)
+                {
+                    return Err("倒计时日期无效".into());
+                }
+            }
             Some("target") => {
                 let time = entry
                     .get("targetTime")
@@ -947,6 +1108,9 @@ fn validate_countdowns(value: &serde_json::Value) -> Result<(), String> {
             _ => return Err("倒计时类型无效".into()),
         }
         ids.push(id.to_string());
+    }
+    if version == Some(2) && !record.contains_key("islandId") {
+        return Err("岛上倒计时选择无效".into());
     }
     if let Some(island) = record.get("islandId")
         && !island.is_null()
@@ -1301,13 +1465,16 @@ pub fn save_island_position(storage: &Storage, x: i32, y: i32) -> Result<(), Str
     Ok(())
 }
 
-/// Forgets the remembered position so the island returns to its default spot.
-pub fn clear_island_position(storage: &Storage) -> Result<(), String> {
-    let db = storage.0.lock().map_err(|e| e.to_string())?;
-    db.connection
-        .execute("DELETE FROM settings WHERE key=?1", [POSITION_KEY])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+pub fn saved_appearance(storage: &Storage) -> Option<serde_json::Value> {
+    load_json_setting(storage, "appearance").ok().flatten()
+}
+
+pub fn target_monitor(storage: &Storage) -> Option<String> {
+    saved_appearance(storage)
+        .filter(|v| v["version"] == 33)?
+        .get("targetMonitorId")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 #[tauri::command]
@@ -1351,13 +1518,21 @@ pub async fn set_data_directory(
         return Err("当前窗口不能修改数据目录".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        migrate_directory(&app.state::<Storage>(), directory)
+        migrate_directory(
+            &app.state::<Storage>(),
+            &app.state::<MailMonitor>(),
+            directory,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn migrate_directory(storage: &Storage, directory: String) -> Result<String, String> {
+fn migrate_directory(
+    storage: &Storage,
+    monitor: &MailMonitor,
+    directory: String,
+) -> Result<String, String> {
     let mut db = storage.0.lock().map_err(|e| e.to_string())?;
     let target_dir = fs::canonicalize(&directory).map_err(|e| format!("无法访问所选目录: {e}"))?;
     if !target_dir.is_dir() {
@@ -1366,7 +1541,17 @@ fn migrate_directory(storage: &Storage, directory: String) -> Result<String, Str
     if fs::canonicalize(&db.directory).map_err(|e| e.to_string())? == target_dir {
         return Ok(display_directory(&target_dir));
     }
+    checkpoint(&db.connection)?;
     let target = target_dir.join(DB_NAME);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if target_dir
+            .join(format!("{DB_NAME}{suffix}"))
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err("目标目录中存在数据库日志，未迁移".into());
+        }
+    }
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1393,6 +1578,7 @@ fn migrate_directory(storage: &Storage, directory: String) -> Result<String, Str
     })();
     match result {
         Ok(connection) => {
+            monitor.clear_cache();
             db.connection = connection;
             db.directory = target_dir;
             Ok(display_directory(&db.directory))
@@ -1414,13 +1600,21 @@ pub async fn use_existing_data_directory(
         return Err("当前窗口不能修改数据目录".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        open_existing_directory(&app.state::<Storage>(), directory)
+        open_existing_directory(
+            &app.state::<Storage>(),
+            &app.state::<MailMonitor>(),
+            directory,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn open_existing_directory(storage: &Storage, directory: String) -> Result<String, String> {
+fn open_existing_directory(
+    storage: &Storage,
+    monitor: &MailMonitor,
+    directory: String,
+) -> Result<String, String> {
     let mut db = storage.0.lock().map_err(|e| e.to_string())?;
     let target_dir = fs::canonicalize(directory).map_err(|e| format!("无法访问所选目录: {e}"))?;
     if !target_dir.is_dir() {
@@ -1429,6 +1623,7 @@ fn open_existing_directory(storage: &Storage, directory: String) -> Result<Strin
     if fs::canonicalize(&db.directory).map_err(|e| e.to_string())? == target_dir {
         return Ok(display_directory(&target_dir));
     }
+    checkpoint(&db.connection)?;
     let target = target_dir.join(DB_NAME);
     let check = Connection::open_with_flags(&target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| "所选目录没有可读取的数据库")?;
@@ -1445,7 +1640,9 @@ fn open_existing_directory(storage: &Storage, directory: String) -> Result<Strin
     check
         .prepare("SELECT key,value FROM settings LIMIT 0")
         .map_err(|_| "数据库结构无效，未切换数据目录")?;
-    let account_columns = if version == 1 {
+    let account_columns = if version >= 6 {
+        "SELECT id,email,host,port,uid_validity,last_uid,name FROM mail_accounts LIMIT 0"
+    } else if version == 1 {
         "SELECT id,email,host,port FROM mail_accounts LIMIT 0"
     } else {
         "SELECT id,email,host,port,uid_validity,last_uid FROM mail_accounts LIMIT 0"
@@ -1475,6 +1672,7 @@ fn open_existing_directory(storage: &Storage, directory: String) -> Result<Strin
             .map_err(|e| e.to_string())?,
     )?;
     write_bootstrap(&db.bootstrap, &target_dir)?;
+    monitor.clear_cache();
     db.connection = connection;
     db.directory = target_dir;
     Ok(display_directory(&db.directory))
@@ -1483,6 +1681,89 @@ fn open_existing_directory(storage: &Storage, directory: String) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn day_checks_calendar_and_leap_centuries() {
+        for day in ["2000-02-29", "2024-02-29", "2026-04-30", "2026-12-31"] {
+            assert!(valid_day(day));
+        }
+        for day in [
+            "0000-01-01",
+            "1900-02-29",
+            "2100-02-29",
+            "2023-02-29",
+            "2026-02-31",
+            "2026-04-31",
+            "2026-13-01",
+            "2026-00-01",
+            "2026-01-00",
+            "2026-1-01",
+            "2026/01/01",
+            "2026-〇-01",
+        ] {
+            assert!(!valid_day(day));
+        }
+    }
+
+    #[test]
+    fn oversized_setting_preserves_existing_value() {
+        let storage = memory_storage();
+        let key = "test";
+        let value = serde_json::json!("a".repeat(65534));
+        save_json_setting(&storage, key, &value).unwrap();
+        assert!(save_json_setting(&storage, key, &serde_json::json!("岛".repeat(22000))).is_err());
+        assert_eq!(load_json_setting(&storage, key).unwrap(), Some(value));
+    }
+
+    #[test]
+    fn migration_refuses_orphaned_journals_without_modifying_either_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = initialize_at(root.path().join("config"), root.path().join("old")).unwrap();
+        save_json_setting(&storage, "test", &serde_json::json!(1)).unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let orphan = target.join(format!("{DB_NAME}-wal"));
+        fs::write(&orphan, b"preserve").unwrap();
+        assert!(
+            migrate_directory(
+                &storage,
+                &MailMonitor::default(),
+                target.to_string_lossy().into_owned()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(orphan).unwrap(), b"preserve");
+        assert!(!target.join(DB_NAME).exists());
+        assert_eq!(
+            load_json_setting(&storage, "test").unwrap(),
+            Some(serde_json::json!(1))
+        );
+    }
+
+    #[test]
+    fn disk_database_uses_wal_and_checkpoints_before_switching() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = open_database(&root.path().join(DB_NAME)).unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        conn.execute("INSERT INTO settings VALUES ('key','value')", [])
+            .unwrap();
+        checkpoint(&conn).unwrap();
+        assert_eq!(
+            fs::metadata(root.path().join(format!("{DB_NAME}-wal")))
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
     #[test]
     fn parses_island_user_scale_with_fallback() {
         assert_eq!(
@@ -1572,9 +1853,14 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&value).unwrap()["scale"],
                 1.1
             );
-            db.connection.execute("INSERT INTO mail_accounts VALUES ('a','a@example.com','imap.example.com',993,1,10)", []).unwrap();
+            db.connection.execute("INSERT INTO mail_accounts(id,email,host,port,uid_validity,last_uid) VALUES ('a','a@example.com','imap.example.com',993,1,10)", []).unwrap();
         }
-        migrate_directory(&storage, new.to_string_lossy().into_owned()).unwrap();
+        migrate_directory(
+            &storage,
+            &MailMonitor::default(),
+            new.to_string_lossy().into_owned(),
+        )
+        .unwrap();
         assert!(old.join(DB_NAME).exists());
         assert!(new.join(DB_NAME).exists());
         let reopened = initialize_at(config, old.clone()).unwrap();
@@ -1589,8 +1875,20 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(migrate_directory(&storage, old.to_string_lossy().into_owned()).is_err());
-        open_existing_directory(&storage, old.to_string_lossy().into_owned()).unwrap();
+        assert!(
+            migrate_directory(
+                &storage,
+                &MailMonitor::default(),
+                old.to_string_lossy().into_owned()
+            )
+            .is_err()
+        );
+        open_existing_directory(
+            &storage,
+            &MailMonitor::default(),
+            old.to_string_lossy().into_owned(),
+        )
+        .unwrap();
         assert_eq!(
             storage
                 .0
@@ -1618,8 +1916,8 @@ mod tests {
         assert!(validate_appearance(&serde_json::json!({"version": 5, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "double", "language": "zh-CN"})).is_err());
         assert!(validate_appearance(&serde_json::json!({"version": 5, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click", "language": "xx"})).is_err());
         assert!(validate_appearance(&serde_json::json!({"version": 5, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click"})).is_err());
-        assert!(validate_appearance(&serde_json::json!({"version": 4, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click"})).is_err());
-        assert!(validate_appearance(&serde_json::json!({"version": 3, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3})).is_err());
+        assert!(validate_appearance(&serde_json::json!({"version": 4, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click"})).is_ok());
+        assert!(validate_appearance(&serde_json::json!({"version": 3, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3})).is_ok());
         assert!(validate_appearance(&serde_json::json!({"version": 6, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click", "language": "zh-CN", "idleWidgets": ["water", "clock"]})).is_ok());
         assert!(validate_appearance(&serde_json::json!({"version": 6, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click", "language": "zh-CN"})).is_err());
         assert!(validate_appearance(&serde_json::json!({"version": 6, "theme": "system", "scale": 1.0, "showClock": true, "autoCollapseSeconds": 3, "expandTrigger": "click", "language": "zh-CN", "idleWidgets": ["clock", "clock"]})).is_err());
@@ -1746,6 +2044,47 @@ mod tests {
     }
 
     #[test]
+    fn v2_calendar_countdowns_require_matching_nullable_fields() {
+        use serde_json::json;
+        let record = json!({"version":2,"islandId":"a","items":[
+            {"kind":"date","id":"a","label":"Leap","targetDate":"2028-02-29","targetTime":null,"durationSeconds":null},
+            {"kind":"target","id":"b","label":"Time","targetDate":null,"targetTime":"23:59","durationSeconds":null},
+            {"kind":"duration","id":"c","label":"Timer","targetDate":null,"targetTime":null,"durationSeconds":59999}]});
+        assert!(validate_countdowns(&record).is_ok());
+        for id in [" tea", " ", &"茶".repeat(22)] {
+            let mut bad = record.clone();
+            bad["items"][1]["id"] = json!(id);
+            assert!(validate_countdowns(&bad).is_err());
+        }
+        for date in [
+            "1900-02-29",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-2-01",
+            "0000-01-01",
+            "bad",
+        ] {
+            let mut bad = record.clone();
+            bad["items"][0]["targetDate"] = json!(date);
+            assert!(validate_countdowns(&bad).is_err());
+        }
+        for version in [1, 3] {
+            let mut bad = record.clone();
+            bad["version"] = json!(version);
+            assert!(validate_countdowns(&bad).is_err());
+        }
+        let mut bad = record.clone();
+        bad["items"][0]["durationSeconds"] = json!(1);
+        assert!(validate_countdowns(&bad).is_err());
+        let mut missing = record;
+        missing["items"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("targetDate");
+        assert!(validate_countdowns(&missing).is_err());
+    }
+
+    #[test]
     fn validates_countdowns_and_timer_snapshots() {
         let countdowns = serde_json::json!({
             "version": 1,
@@ -1788,6 +2127,43 @@ mod tests {
     }
 
     #[test]
+    fn v6_mail_name_migration_keeps_cursors_and_rolls_back_failure() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE mail_accounts(id TEXT,uid_validity INTEGER,last_uid INTEGER); INSERT INTO mail_accounts VALUES ('a',7,99); PRAGMA user_version=5;").unwrap();
+        let conn = initialize_connection(conn).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT name,uid_validity,last_uid FROM mail_accounts WHERE id='a'",
+                [],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            (String::new(), 7, 99)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DB_NAME);
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch("CREATE TABLE mail_accounts(name TEXT); INSERT INTO mail_accounts VALUES ('kept'); PRAGMA user_version=5;").unwrap();
+        assert!(initialize_connection(conn).is_err());
+        let conn = Connection::open(&file).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT name FROM mail_accounts", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
+
+    #[test]
     fn upgrades_version_one_and_rejects_invalid_existing_database() {
         let root = tempfile::tempdir().unwrap();
         let old = root.path().join("old");
@@ -1807,12 +2183,19 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            5
+            SCHEMA_VERSION
         );
         let conn = Connection::open(broken.join(DB_NAME)).unwrap();
         conn.execute_batch("CREATE TABLE settings (bad TEXT); CREATE TABLE mail_accounts (bad TEXT); PRAGMA user_version = 2;").unwrap();
         drop(conn);
-        assert!(open_existing_directory(&storage, broken.to_string_lossy().into_owned()).is_err());
+        assert!(
+            open_existing_directory(
+                &storage,
+                &MailMonitor::default(),
+                broken.to_string_lossy().into_owned()
+            )
+            .is_err()
+        );
         assert!(broken.join(DB_NAME).exists());
     }
 
@@ -1831,7 +2214,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            SCHEMA_VERSION
         );
         assert!(
             conn.prepare("SELECT id,provider,name,secret,pinned FROM ai_accounts")
@@ -1851,7 +2234,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            SCHEMA_VERSION
         );
         let (water_ml, pomodoros, sedentary_breaks): (i64, i64, i64) = conn
             .query_row(
@@ -2515,5 +2898,71 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
             v32
         );
+        use serde_json::json;
+        let mut v33 = v32.clone();
+        v33["version"] = json!(33);
+        assert!(validate_appearance(&v33).is_err());
+        let extras = json!({
+            "islandPagesOrder":["timer","music","mail","water","sedentary","ai","device","messages","notice"],
+            "hiddenIslandPages":["notice","timer"],"scrollVolumeEnabled":false,"soundEnabled":true,
+            "soundVolume":60,"whiteNoise":"pink","dndEnabled":false,
+            "statusNoticeFilters":{"volume":true,"brightness":true,"power":true,"bluetooth":false,"audioDevice":true},
+            "notificationBlockedApps":["A","应用"],"targetMonitorId":null,
+            "hotkeyMicMute":{"combo":"Ctrl+M","double":false},"hotkeyDnd":null
+        });
+        v33.as_object_mut()
+            .unwrap()
+            .extend(extras.as_object().unwrap().clone());
+        v33["idleWidgets"] = json!(["clock", "perf"]);
+        save_appearance_value(&conn, &v33).unwrap();
+        for key in extras.as_object().unwrap().keys() {
+            let mut bad = v33.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(validate_appearance(&bad).is_err(), "{key}");
+        }
+        for (key, invalid) in [
+            ("version", json!(34)),
+            ("soundVolume", json!(101)),
+            ("soundVolume", json!(0.1)),
+            ("whiteNoise", json!("white")),
+            ("soundEnabled", json!(0)),
+            ("scrollVolumeEnabled", json!("true")),
+            ("dndEnabled", json!(null)),
+            ("notificationBlockedApps", json!(["A", "a"])),
+            ("notificationBlockedApps", json!([" a "])),
+            ("notificationBlockedApps", json!(["x".repeat(65)])),
+            (
+                "notificationBlockedApps",
+                json!((0..33).map(|v| v.to_string()).collect::<Vec<_>>()),
+            ),
+            ("targetMonitorId", json!("m".repeat(129))),
+            ("statusNoticeFilters", json!({"volume":true})),
+            ("hotkeyMicMute", json!({"combo":"Alt","double":false})),
+            ("hotkeyDnd", json!(false)),
+            ("hiddenIslandPages", extras["islandPagesOrder"].clone()),
+            ("hiddenIslandPages", json!(["mail", "mail"])),
+            ("islandPagesOrder", json!(["timer"])),
+            (
+                "islandPagesOrder",
+                json!([
+                    "timer",
+                    "music",
+                    "mail",
+                    "water",
+                    "sedentary",
+                    "ai",
+                    "device",
+                    "messages",
+                    "timer"
+                ]),
+            ),
+            ("idleWidgets", json!(["perf", "perf"])),
+        ] {
+            let mut bad = v33.clone();
+            bad[key] = invalid;
+            assert!(save_appearance_value(&conn, &bad).is_err(), "{key}");
+        }
+        v32["idleWidgets"] = json!(["perf"]);
+        assert!(validate_appearance(&v32).is_err());
     }
 }

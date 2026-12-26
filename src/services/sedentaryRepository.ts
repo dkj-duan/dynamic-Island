@@ -13,14 +13,18 @@ import {
   type SedentarySettings,
 } from "../domain/sedentary";
 
-export async function loadSedentarySettings(): Promise<SedentarySettings> {
+export async function loadSedentarySettingsStrict(): Promise<SedentarySettings> {
   if (!isTauri()) return defaultSedentarySettings;
-  try {
-    const value = await invoke<unknown | null>("load_sedentary");
-    return parseSedentarySettings(value) ?? defaultSedentarySettings;
-  } catch {
-    return defaultSedentarySettings;
-  }
+  const value = await invoke<unknown>("load_sedentary");
+  if (value === null) return defaultSedentarySettings;
+  const parsed = parseSedentarySettings(value);
+  if (!parsed) throw new Error("Invalid sedentary settings");
+  return parsed;
+}
+
+// Only the read-only island and preview may fall back when storage fails.
+export function loadSedentarySettings(): Promise<SedentarySettings> {
+  return loadSedentarySettingsStrict().catch(() => defaultSedentarySettings);
 }
 
 export async function saveSedentarySettings(
@@ -32,16 +36,21 @@ export async function saveSedentarySettings(
   });
 }
 
-export async function loadSedentaryProgress(
+export async function loadSedentaryProgressStrict(
   now = Date.now(),
 ): Promise<SedentaryProgress> {
   if (!isTauri()) return emptySedentaryProgress(now);
-  try {
-    const value = await invoke<unknown | null>("load_sedentary_progress");
-    return normalizeSedentaryProgress(parseSedentaryProgress(value), now);
-  } catch {
-    return emptySedentaryProgress(now);
-  }
+  const value = await invoke<unknown>("load_sedentary_progress");
+  if (value === null) return emptySedentaryProgress(now);
+  const parsed = parseSedentaryProgress(value);
+  if (!parsed) throw new Error("Invalid sedentary progress");
+  return normalizeSedentaryProgress(parsed, now);
+}
+
+export function loadSedentaryProgress(now = Date.now()) {
+  return loadSedentaryProgressStrict(now).catch(() =>
+    emptySedentaryProgress(now),
+  );
 }
 
 export async function saveSedentaryProgress(

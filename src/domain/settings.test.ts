@@ -1,11 +1,177 @@
 import { describe, expect, it } from "vitest";
 import {
+  APPEARANCE_VERSION,
   automaticIslandText,
   defaultAppearance,
+  defaultStatusNoticeFilters,
   parseAppearance,
+  visibleIslandPages,
+  whiteNoiseKinds,
 } from "./settings";
 
+const v33Defaults = {
+  islandPagesOrder: [
+    "timer",
+    "music",
+    "mail",
+    "water",
+    "sedentary",
+    "ai",
+    "device",
+    "messages",
+    "notice",
+  ],
+  hiddenIslandPages: [],
+  scrollVolumeEnabled: false,
+  soundEnabled: false,
+  soundVolume: 60,
+  whiteNoise: "none",
+  dndEnabled: false,
+  statusNoticeFilters: {
+    volume: true,
+    brightness: true,
+    power: true,
+    bluetooth: true,
+    audioDevice: true,
+  },
+  notificationBlockedApps: [],
+  targetMonitorId: null,
+  hotkeyMicMute: null,
+  hotkeyDnd: null,
+};
+
+describe("appearance v33", () => {
+  const current = { ...defaultAppearance, version: 33 };
+  const order = v33Defaults.islandPagesOrder;
+
+  it("upgrades v32 without changing existing preferences or sharing new arrays", () => {
+    expect(APPEARANCE_VERSION).toBe(33);
+    const old: Record<string, unknown> = {
+      ...current,
+      version: 32,
+      islandMascotPlacement: "peek-right",
+    };
+    for (const key of Object.keys(v33Defaults)) delete old[key];
+    const migrated = parseAppearance(old);
+    expect(migrated).toEqual({
+      ...defaultAppearance,
+      ...v33Defaults,
+      islandMascotPlacement: "peek-right",
+    });
+    expect(migrated.islandPagesOrder).not.toBe(
+      defaultAppearance.islandPagesOrder,
+    );
+    expect(migrated.statusNoticeFilters).not.toBe(
+      defaultAppearance.statusNoticeFilters,
+    );
+    expect(() => parseAppearance({ ...old, idleWidgets: ["perf"] })).toThrow();
+  });
+
+  it("requires every new field on v33 records", () => {
+    expect(parseAppearance(current)).toEqual(defaultAppearance);
+    for (const key of Object.keys(v33Defaults)) {
+      expect(
+        () => parseAppearance({ ...current, [key]: undefined }),
+        key,
+      ).toThrow();
+    }
+  });
+
+  it("preserves preferences and normalizes app names on read", () => {
+    const input = {
+      ...current,
+      idleWidgets: ["clock", "perf"],
+      scrollVolumeEnabled: true,
+      soundEnabled: true,
+      dndEnabled: true,
+      statusNoticeFilters: {
+        ...defaultStatusNoticeFilters,
+        audioDevice: false,
+      },
+      notificationBlockedApps: [" Teams ", "TEAMS", " 微信 "],
+      targetMonitorId: "a".repeat(128),
+      hotkeyMicMute: { combo: "Ctrl+Alt+M", double: false },
+      hotkeyDnd: { combo: "Shift", double: true },
+    };
+    for (const whiteNoise of whiteNoiseKinds) {
+      for (const soundVolume of [0, 100]) {
+        const saved = { ...input, whiteNoise, soundVolume };
+        expect({ ...parseAppearance(saved), version: 33 }).toEqual({
+          ...saved,
+          notificationBlockedApps: ["Teams", "微信"],
+        });
+      }
+    }
+  });
+
+  it("retains the configured order while hiding between zero and eight pages", () => {
+    const reversed = [...order].reverse();
+    const parsed = parseAppearance({
+      ...current,
+      islandPagesOrder: reversed,
+      hiddenIslandPages: ["music", "notice"],
+    });
+    expect(visibleIslandPages(defaultAppearance)).toEqual(order);
+    expect(visibleIslandPages(parsed)).toEqual([
+      "messages",
+      "device",
+      "ai",
+      "sedentary",
+      "water",
+      "mail",
+      "timer",
+    ]);
+    expect(parsed.islandPagesOrder).toEqual(reversed);
+    expect(
+      visibleIslandPages({
+        ...parsed,
+        hiddenIslandPages: parsed.islandPagesOrder.slice(1),
+      }),
+    ).toEqual(["notice"]);
+  });
+
+  it.each([
+    { islandPagesOrder: order.slice(1) },
+    { islandPagesOrder: [...order, "timer"] },
+    { islandPagesOrder: [...order.slice(1), "music"] },
+    { islandPagesOrder: [...order.slice(1), "invalid"] },
+    { hiddenIslandPages: order },
+    { hiddenIslandPages: ["timer", "timer"] },
+    { hiddenIslandPages: ["invalid"] },
+    { hiddenIslandPages: "music" },
+    { scrollVolumeEnabled: 1 },
+    { language: "unknown" },
+    { soundEnabled: "true" },
+    { dndEnabled: null },
+    ...[-1, 101, 2.5, NaN, "60"].map((soundVolume) => ({ soundVolume })),
+    { whiteNoise: "white" },
+    { statusNoticeFilters: {} },
+    { statusNoticeFilters: { ...defaultStatusNoticeFilters, volume: 0 } },
+    { statusNoticeFilters: { ...defaultStatusNoticeFilters, extra: true } },
+    { notificationBlockedApps: "Mail" },
+    { notificationBlockedApps: Array(33).fill("Mail") },
+    { notificationBlockedApps: ["  "] },
+    { notificationBlockedApps: [123] },
+    { notificationBlockedApps: ["a".repeat(65)] },
+    { targetMonitorId: "  " },
+    { targetMonitorId: 2 },
+    { targetMonitorId: "m".repeat(129) },
+    { hotkeyMicMute: { combo: "Alt", double: false } },
+    { hotkeyDnd: { combo: "F6", double: 1 } },
+  ])("rejects invalid fields %j", (bad) => {
+    expect(() => parseAppearance({ ...current, ...bad })).toThrow();
+  });
+});
+
 describe("parseAppearance", () => {
+  it.each([0, -1, 1.5, "1", NaN, Infinity, APPEARANCE_VERSION + 1])(
+    "rejects invalid schema version %s",
+    (version) => {
+      expect(() =>
+        parseAppearance({ ...defaultAppearance, version }),
+      ).toThrow();
+    },
+  );
   it("restores the removed experimental style without losing other settings", () => {
     const previous = { ...defaultAppearance, version: 24 };
     expect(parseAppearance(previous).expandedShape).toBe("classic");
@@ -28,6 +194,7 @@ describe("parseAppearance", () => {
     expect(
       parseAppearance({ version: 1, scale: 1.1, showClock: false }),
     ).toEqual({
+      ...v33Defaults,
       expandedShape: "classic",
       islandAccent: "white",
       islandBackgroundColor: null,

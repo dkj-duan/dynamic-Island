@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { IdleWaterTimer } from "./idleWidgetData";
@@ -24,7 +24,7 @@ export function useIslandWater(
   reminderSeconds: number,
 ) {
   const [water, setWater] = useState<WaterSettings>(defaultWaterSettings);
-  const waterRef = useRef(water);
+  const receivedSettings = useRef(false);
   const [waterReminder, setWaterReminder] = useState(false);
   // The nudge stays configurable long; the timer reads it through a ref so
   // the interval effect never needs to re-register.
@@ -43,21 +43,12 @@ export function useIslandWater(
   const [customWaterMl, setCustomWaterMl] = useState("300");
   const [waterError, setWaterError] = useState("");
   // Session start: the first nudge waits a full interval from here.
-  const [sessionStart] = useState(() => Date.now());
-  const lastReminderRef = useRef(sessionStart);
-  const snoozedUntilRef = useRef<number | null>(null);
-  const waterTodayRef = useRef(todayWater);
-  useEffect(() => {
-    waterRef.current = water;
-  }, [water]);
-  useEffect(() => {
-    waterTodayRef.current = todayWater;
-  }, [todayWater]);
+  const [lastReminder, setLastReminder] = useState(Date.now);
+  const [snoozedUntil, setSnoozedUntil] = useState<number | null>(null);
   useEffect(() => {
     let active = true;
     void loadWaterSettings().then((stored) => {
-      if (!active) return;
-      waterRef.current = stored;
+      if (!active || receivedSettings.current) return;
       setWater(stored);
     });
     return () => {
@@ -71,7 +62,7 @@ export function useIslandWater(
     void listen<unknown>("water-changed", ({ payload }) => {
       const next = parseWaterSettings(payload);
       if (next && active) {
-        waterRef.current = next;
+        receivedSettings.current = true;
         setWater(next);
       }
     })
@@ -85,30 +76,26 @@ export function useIslandWater(
       unlisten?.();
     };
   }, []);
+  const check = useEffectEvent(() => {
+    const settings = water;
+    if (!settings.enabled || todayWater >= settings.goalMl) {
+      return;
+    }
+    const hour = new Date().getHours();
+    if (hour < settings.activeStart || hour >= settings.activeEnd) return;
+    const current = Date.now();
+    if (
+      current <
+      nextReminderAt(lastReminder, settings.reminderMinutes, snoozedUntil)
+    ) {
+      return;
+    }
+    setLastReminder(current);
+    setSnoozedUntil(null);
+    setWaterReminder(true);
+  });
   useEffect(() => {
-    const check = () => {
-      const settings = waterRef.current;
-      if (!settings.enabled || waterTodayRef.current >= settings.goalMl) {
-        return;
-      }
-      const hour = new Date().getHours();
-      if (hour < settings.activeStart || hour >= settings.activeEnd) return;
-      const current = Date.now();
-      if (
-        current <
-        nextReminderAt(
-          lastReminderRef.current,
-          settings.reminderMinutes,
-          snoozedUntilRef.current,
-        )
-      ) {
-        return;
-      }
-      lastReminderRef.current = current;
-      snoozedUntilRef.current = null;
-      setWaterReminder(true);
-    };
-    const id = window.setInterval(check, 30_000);
+    const id = window.setInterval(() => check(), 30_000);
     return () => window.clearInterval(id);
   }, []);
   useEffect(() => {
@@ -143,9 +130,9 @@ export function useIslandWater(
     const hour = current.getHours();
     if (hour >= water.activeStart && hour < water.activeEnd) {
       const next = nextReminderAt(
-        lastReminderRef.current,
+        lastReminder,
         water.reminderMinutes,
-        snoozedUntilRef.current,
+        snoozedUntil,
       );
       if (next < todayEnd.getTime()) {
         if (next <= now) return { soon: true };
@@ -162,8 +149,8 @@ export function useIslandWater(
     setWaterError("");
     try {
       await addWater(amountMl);
-      lastReminderRef.current = Date.now();
-      snoozedUntilRef.current = null;
+      setLastReminder(Date.now());
+      setSnoozedUntil(null);
       setWaterReminder(false);
       setWaterAddedMl(amountMl);
       setWaterAdded((count) => count + 1);
@@ -173,7 +160,7 @@ export function useIslandWater(
     }
   }
   function snoozeWater() {
-    snoozedUntilRef.current = Date.now() + REMINDER_SNOOZE_MS;
+    setSnoozedUntil(Date.now() + REMINDER_SNOOZE_MS);
     setWaterReminder(false);
   }
   return {

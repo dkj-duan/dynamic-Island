@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::time::Duration;
 use tauri::Emitter;
 
@@ -17,9 +18,13 @@ pub struct DeviceStatus {
 
 #[tauri::command]
 pub async fn get_device_status() -> Result<DeviceStatus, String> {
-    tauri::async_runtime::spawn_blocking(read_devices)
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(windows)]
+        let _apartment = crate::MediaApartment::initialize().ok();
+        read_devices(&mut BrightnessReader::default())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Bluetooth addresses arrive as `AA:BB:CC:DD:EE:FF` in varying case; device
@@ -60,7 +65,7 @@ fn power_status(
 /// Classic headsets report their battery on the Hands-Free profile node;
 /// `System.Devices.BatteryLife` is not populated for them.
 #[cfg(target_os = "windows")]
-fn bluetooth_hfp_battery(address: &str) -> Option<u8> {
+fn bluetooth_hfp_batteries(addresses: &[(usize, String)]) -> HashMap<usize, u8> {
     use windows::Win32::Devices::DeviceAndDriverInstallation::{
         CM_GETIDLIST_FILTER_ENUMERATOR, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
         CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
@@ -73,32 +78,29 @@ fn bluetooth_hfp_battery(address: &str) -> Option<u8> {
         fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
         pid: 2,
     };
-    let mac = normalized_mac(address)?;
+    let mut batteries = HashMap::new();
+    if addresses.is_empty() {
+        return batteries;
+    }
     unsafe {
-        let filter: Vec<u16> = "BTHENUM".encode_utf16().chain(std::iter::once(0)).collect();
+        let filter = windows::core::w!("BTHENUM");
         let mut length = 0u32;
-        if CM_Get_Device_ID_List_SizeW(
-            &mut length,
-            PCWSTR(filter.as_ptr()),
-            CM_GETIDLIST_FILTER_ENUMERATOR,
-        ) != CR_SUCCESS
+        if CM_Get_Device_ID_List_SizeW(&mut length, filter, CM_GETIDLIST_FILTER_ENUMERATOR)
+            != CR_SUCCESS
         {
-            return None;
+            return batteries;
         }
         let mut list = vec![0u16; length as usize];
-        if CM_Get_Device_ID_ListW(
-            PCWSTR(filter.as_ptr()),
-            &mut list,
-            CM_GETIDLIST_FILTER_ENUMERATOR,
-        ) != CR_SUCCESS
-        {
-            return None;
+        if CM_Get_Device_ID_ListW(filter, &mut list, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS {
+            return batteries;
         }
         for id in list.split(|value| *value == 0) {
             let text = String::from_utf16_lossy(id).to_ascii_uppercase();
-            if !is_handsfree_node(&text, &mac) {
+            let Some((index, _)) = addresses.iter().find(|(index, mac)| {
+                !batteries.contains_key(index) && is_handsfree_node(&text, mac)
+            }) else {
                 continue;
-            }
+            };
             let mut devinst = 0u32;
             if CM_Locate_DevNodeW(&mut devinst, PCWSTR(id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
                 != CR_SUCCESS
@@ -121,11 +123,11 @@ fn bluetooth_hfp_battery(address: &str) -> Option<u8> {
             }
             let written = (value_size as usize).min(value.len());
             if let Some(percent) = decode_battery_percent(property_type, &value[..written]) {
-                return Some(percent);
+                batteries.insert(*index, percent);
             }
         }
     }
-    None
+    batteries
 }
 
 /// Decodes the Bluetooth battery property, which vendors report either as a
@@ -148,7 +150,49 @@ fn decode_battery_percent(
     (percent <= 100).then_some(percent)
 }
 
-fn read_devices() -> DeviceStatus {
+#[derive(Default)]
+struct BrightnessReader {
+    #[cfg(windows)]
+    connection: Option<wmi::WMIConnection>,
+    #[cfg(windows)]
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(windows)]
+impl BrightnessReader {
+    fn sample(&mut self) -> Option<u8> {
+        use std::time::Instant;
+        #[derive(serde::Deserialize)]
+        struct Brightness {
+            #[serde(rename = "CurrentBrightness")]
+            value: u8,
+        }
+        if self.retry_at.is_some_and(|until| Instant::now() < until) {
+            return None;
+        }
+        if self.connection.is_none() {
+            self.connection = wmi::WMIConnection::with_namespace_path("ROOT\\WMI").ok();
+        }
+        const QUERY: &str =
+            "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE";
+        let value = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.raw_query::<Brightness>(QUERY).ok())
+            .and_then(|values| values.first().map(|value| value.value));
+        if value.is_none() {
+            // External displays often have no WMI brightness provider.
+            // Reconnect later to tolerate docking or a WMI service restart.
+            self.connection = None;
+            self.retry_at = Some(Instant::now() + Duration::from_secs(300));
+        } else {
+            self.retry_at = None;
+        }
+        value
+    }
+}
+
+fn read_devices(reader: &mut BrightnessReader) -> DeviceStatus {
     #[cfg(target_os = "windows")]
     {
         use std::future::IntoFuture;
@@ -159,21 +203,7 @@ fn read_devices() -> DeviceStatus {
         use windows::Foundation::IPropertyValue;
         use windows::core::{HSTRING, Interface};
         use windows_collections::IIterable;
-        #[derive(serde::Deserialize)]
-        struct Brightness {
-            #[serde(rename = "CurrentBrightness")]
-            value: u8,
-        }
-        let brightness = wmi::WMIConnection::with_namespace_path("ROOT\\WMI")
-            .ok()
-            .and_then(|connection| {
-                connection
-                    .raw_query::<Brightness>(
-                        "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE",
-                    )
-                    .ok()
-            })
-            .and_then(|values| values.first().map(|value| value.value));
+        let brightness = reader.sample();
         let bluetooth = (|| {
             let selectors = [
                 BluetoothDevice::GetDeviceSelectorFromConnectionStatus(
@@ -186,13 +216,14 @@ fn read_devices() -> DeviceStatus {
                 .ok()?,
             ];
             let mut devices = Vec::new();
+            let mut missing = Vec::new();
             for selector in selectors {
                 let requested: IIterable<HSTRING> = vec![
                     HSTRING::from("System.Devices.BatteryLife"),
                     HSTRING::from("System.Devices.Aep.DeviceAddress"),
                 ]
                 .into();
-                let collection = futures::executor::block_on(
+                let collection = tauri::async_runtime::block_on(
                     DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(
                         &selector, &requested,
                     )
@@ -232,10 +263,12 @@ fn read_devices() -> DeviceStatus {
                                         .and_then(|value| u8::try_from(value).ok())
                                 })
                             })
-                            .filter(|value| *value <= 100)
-                            // Classic headsets report their battery on the
-                            // Hands-Free node instead of BatteryLife.
-                            .or_else(|| address.as_deref().and_then(bluetooth_hfp_battery));
+                            .filter(|value| *value <= 100);
+                        if battery.is_none()
+                            && let Some(mac) = address.as_deref().and_then(normalized_mac)
+                        {
+                            missing.push((devices.len(), mac));
+                        }
                         devices.push(BluetoothStatus {
                             id: device.Id().ok()?.to_string(),
                             name,
@@ -243,6 +276,9 @@ fn read_devices() -> DeviceStatus {
                         });
                     }
                 }
+            }
+            for (index, percent) in bluetooth_hfp_batteries(&missing) {
+                devices[index].battery = Some(percent);
             }
             Some(devices)
         })();
@@ -258,7 +294,7 @@ fn read_devices() -> DeviceStatus {
     }
 }
 
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
     volume: Option<u8>,
@@ -268,6 +304,12 @@ pub struct SystemStatus {
     charging: Option<bool>,
     output_device: Option<crate::audio::AudioDevice>,
     input_device: Option<crate::audio::AudioDevice>,
+    mic_muted: Option<bool>,
+    mic_active: Option<bool>,
+    cpu_percent: Option<u8>,
+    memory_percent: Option<u8>,
+    net_down_bps: Option<u64>,
+    net_up_bps: Option<u64>,
 }
 
 #[tauri::command]
@@ -275,6 +317,43 @@ pub async fn get_system_status() -> Result<SystemStatus, String> {
     tauri::async_runtime::spawn_blocking(read_status)
         .await
         .map_err(|e| e.to_string())
+}
+
+// Serialize read-modify-write operations and the corresponding snapshots.
+static STATUS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+async fn change_audio<T: Send + 'static>(
+    app: tauri::AppHandle,
+    change: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let result = change()?;
+        app.emit("system-status-changed", read_status())
+            .map_err(|e| e.to_string())?;
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "音频任务失败")?
+}
+
+#[tauri::command]
+pub async fn toggle_microphone_mute(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<bool, String> {
+    crate::require_window(&window, &["main", "island"])?;
+    change_audio(app, crate::audio::toggle_mic).await
+}
+
+#[tauri::command]
+pub async fn adjust_system_volume(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    delta: i32,
+) -> Result<u8, String> {
+    crate::require_window(&window, &["main", "island"])?;
+    change_audio(app, move || crate::audio::adjust_volume(delta)).await
 }
 
 /// How often the background sampler reads the cheap status snapshot
@@ -325,19 +404,28 @@ pub fn spawn_status_sampler<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     let _ = std::thread::Builder::new()
         .name("status-sampler".into())
         .spawn(move || {
+            #[cfg(windows)]
+            let _apartment = crate::MediaApartment::initialize().ok();
+            let mut brightness = BrightnessReader::default();
             let mut sampler = StatusSampler::default();
             let mut round: u64 = 0;
             loop {
-                let devices = round.is_multiple_of(DEVICE_SAMPLE_EVERY).then(read_devices);
+                let devices = round
+                    .is_multiple_of(DEVICE_SAMPLE_EVERY)
+                    .then(|| read_devices(&mut brightness));
+                let guard = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let (status, devices) = sampler.observe(read_status(), devices);
                 if let Some(status) = status {
                     let _ = app.emit("system-status-changed", status);
                 }
+                drop(guard);
                 if let Some(devices) = devices {
                     let _ = app.emit("device-status-changed", devices);
                 }
                 round = round.wrapping_add(1);
-                std::thread::sleep(STATUS_SAMPLE_INTERVAL);
+                if !crate::background::sleep(STATUS_SAMPLE_INTERVAL) {
+                    break;
+                }
             }
         });
 }
@@ -355,6 +443,7 @@ mod sampler_tests {
             charging: Some(false),
             output_device: None,
             input_device: None,
+            ..Default::default()
         }
     }
 
@@ -370,6 +459,30 @@ mod sampler_tests {
                     })
                     .collect(),
             ),
+        }
+    }
+
+    #[test]
+    fn status_json_preserves_all_camel_case_fields() {
+        let value = serde_json::to_value(status(Some(50))).unwrap();
+        let keys = [
+            "volume",
+            "muted",
+            "onAc",
+            "battery",
+            "charging",
+            "outputDevice",
+            "inputDevice",
+            "micMuted",
+            "micActive",
+            "cpuPercent",
+            "memoryPercent",
+            "netDownBps",
+            "netUpBps",
+        ];
+        assert_eq!(value.as_object().unwrap().len(), keys.len());
+        for key in keys {
+            assert!(value.get(key).is_some(), "{key}");
         }
     }
 
@@ -409,31 +522,11 @@ mod sampler_tests {
 fn read_status() -> SystemStatus {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-        use windows::Win32::Media::Audio::{
-            IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
-        };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-        };
         use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
         unsafe {
             let mut status = SYSTEM_POWER_STATUS::default();
             let power_ok = GetSystemPowerStatus(&mut status).is_ok();
-            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let audio = (|| {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-                let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-                Some((
-                    (endpoint.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as u8,
-                    endpoint.GetMute().ok()?.as_bool(),
-                ))
-            })();
-            if initialized {
-                CoUninitialize();
-            }
+            let audio = crate::audio::output_status();
             let (on_ac, battery, charging) = if power_ok {
                 power_status(
                     status.ACLineStatus,
@@ -443,7 +536,15 @@ fn read_status() -> SystemStatus {
             } else {
                 (None, None, None)
             };
+            let (mic_muted, mic_active) = crate::audio::microphone_status();
+            let perf = crate::perf::sample();
             SystemStatus {
+                mic_muted,
+                mic_active,
+                cpu_percent: perf.cpu,
+                memory_percent: perf.memory,
+                net_down_bps: perf.down,
+                net_up_bps: perf.up,
                 volume: audio.map(|v| v.0),
                 muted: audio.map(|v| v.1),
                 on_ac,
@@ -463,6 +564,7 @@ fn read_status() -> SystemStatus {
         charging: None,
         output_device: None,
         input_device: None,
+        ..Default::default()
     }
 }
 
@@ -501,6 +603,18 @@ mod tests {
         );
         assert_eq!(normalized_mac("(((())))"), None);
         assert_eq!(normalized_mac("AABBCCDDEEFF0"), None);
+    }
+
+    #[test]
+    fn brightness_backoff_skips_wmi_connection() {
+        let mut reader = super::BrightnessReader {
+            connection: None,
+            retry_at: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        };
+        let retry = reader.retry_at;
+        assert_eq!(reader.sample(), None);
+        assert_eq!(reader.retry_at, retry);
+        assert!(reader.connection.is_none());
     }
 
     #[test]

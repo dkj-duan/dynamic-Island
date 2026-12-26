@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   deviceChanges,
+  isAppNotificationBlocked,
+  isStatusNoticeAllowed,
   acknowledgeMessageAttention,
   nextMessageAttention,
   notificationSource,
@@ -9,7 +11,40 @@ import {
   systemChanges,
   messageView,
 } from "./systemNotices";
-import { parseAppearance } from "./settings";
+import { defaultStatusNoticeFilters, parseAppearance } from "./settings";
+
+describe("notice filtering", () => {
+  it.each([
+    ["volume", "volume"],
+    ["power", "power"],
+    ["brightness", "brightness"],
+    ["audio", "audioDevice"],
+    ["bluetooth", "bluetooth"],
+  ] as const)(
+    "filters %s independently of forwarded notifications",
+    (kind, filter) => {
+      const notice = { kind, label: "", value: "" };
+      const filters = { ...defaultStatusNoticeFilters, [filter]: false };
+      expect(isStatusNoticeAllowed(notice, defaultStatusNoticeFilters)).toBe(
+        true,
+      );
+      expect(isStatusNoticeAllowed(notice, filters)).toBe(false);
+      expect(
+        isStatusNoticeAllowed({ ...notice, kind: "notification" }, filters),
+      ).toBe(true);
+    },
+  );
+
+  it("matches trimmed literal substrings without treating blanks as wildcards", () => {
+    const blocked = ["  ", " TeAmS ", "微信", "a.b"];
+    expect(isAppNotificationBlocked("  TEAMS  ", blocked)).toBe(true);
+    expect(isAppNotificationBlocked("Microsoft Teams", blocked)).toBe(true);
+    expect(isAppNotificationBlocked("企业微信", blocked)).toBe(true);
+    expect(isAppNotificationBlocked("aXb", blocked)).toBe(false);
+    expect(isAppNotificationBlocked("", blocked)).toBe(false);
+    expect(isAppNotificationBlocked("Mail", [])).toBe(false);
+  });
+});
 
 const appearance = {
   ...parseAppearance({ version: 1, scale: 1, showClock: true }),
@@ -90,6 +125,12 @@ describe("Chat notification routing and privacy", () => {
 
 describe("system status changes", () => {
   const initial = {
+    micActive: null,
+    micMuted: null,
+    cpuPercent: null,
+    memoryPercent: null,
+    netDownBps: null,
+    netUpBps: null,
     volume: 50,
     muted: false,
     onAc: true,

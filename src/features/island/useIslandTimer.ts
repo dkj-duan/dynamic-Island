@@ -14,6 +14,7 @@ import {
 } from "../../domain/timer";
 import {
   defaultCountdowns,
+  parseCountdowns,
   type CountdownItem,
   type CountdownSettings,
 } from "../../domain/countdown";
@@ -44,7 +45,7 @@ import { t } from "../../services/i18n";
  * and named countdowns, including persistence across restarts and the shared
  * `now` beat the header clock and idle widgets read.
  */
-export function useIslandTimer() {
+export function useIslandTimer(appHidden: boolean) {
   const [timer, setTimer] = useState<TimerState>({ status: "idle" });
   const [minutes, setMinutes] = useState("");
   const [seconds, setSeconds] = useState("");
@@ -63,6 +64,7 @@ export function useIslandTimer() {
     () => emptyProgress(Date.now()),
   );
   const pomodoroRef = useRef(pomodoro);
+  const receivedSettings = useRef(false);
   const progressRef = useRef(pomodoroProgress);
   const timerModeRef = useRef(timerMode);
   const restoredTimerRef = useRef(false);
@@ -86,9 +88,11 @@ export function useIslandTimer() {
         loadPomodoroProgress(),
       ]);
       if (!active) return;
-      pomodoroRef.current = settings;
+      if (!receivedSettings.current) {
+        pomodoroRef.current = settings;
+        setPomodoro(settings);
+      }
       progressRef.current = progress;
-      setPomodoro(settings);
       setPomodoroProgress(progress);
     })();
     return () => {
@@ -102,6 +106,7 @@ export function useIslandTimer() {
     void listen<unknown>("pomodoro-changed", ({ payload }) => {
       const next = parsePomodoroSettings(payload);
       if (next && active) {
+        receivedSettings.current = true;
         pomodoroRef.current = next;
         setPomodoro(next);
       }
@@ -117,11 +122,11 @@ export function useIslandTimer() {
     };
   }, []);
   useEffect(() => {
-    if (timer.status !== "running") return;
+    if (appHidden) return;
     const tick = () => {
       const current = Date.now();
       setNow(current);
-      if (current >= timer.endsAt) {
+      if (timer.status === "running" && current >= timer.endsAt) {
         if (!finishCountedRef.current) {
           finishCountedRef.current = true;
           if (timerModeRef.current === "focus") {
@@ -139,25 +144,33 @@ export function useIslandTimer() {
       }
     };
     tick();
-    const interval = window.setInterval(tick, 250);
+    const interval = window.setInterval(
+      tick,
+      timer.status === "running" ? 250 : 1000,
+    );
     return () => window.clearInterval(interval);
-  }, [timer]);
-  // The header clock and the idle water countdown both need a live beat, so
-  // this keeps ticking while the panel is collapsed too.
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  }, [timer, appHidden]);
   useEffect(() => {
     let active = true;
+    let request = 0;
     const load = () => {
+      const id = ++request;
       void loadCountdowns().then((next) => {
-        if (active) setCountdowns(next);
+        if (active && id === request) setCountdowns(next);
       });
     };
     load();
     let unlisten: (() => void) | undefined;
-    void listen("countdowns-changed", load)
+    void listen<unknown>("countdowns-changed", ({ payload }) => {
+      if (!active) return;
+      if (!payload) return load();
+      try {
+        setCountdowns(parseCountdowns(payload));
+        request++;
+      } catch {
+        load();
+      }
+    })
       .then((dispose) => {
         if (active) unlisten = dispose;
         else dispose();

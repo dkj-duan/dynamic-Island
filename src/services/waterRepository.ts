@@ -8,14 +8,18 @@ import {
   type WaterSettings,
 } from "../domain/water";
 
-export async function loadWaterSettings(): Promise<WaterSettings> {
+export async function loadWaterSettingsStrict(): Promise<WaterSettings> {
   if (!isTauri()) return defaultWaterSettings;
-  try {
-    const value = await invoke<unknown | null>("load_water");
-    return parseWaterSettings(value) ?? defaultWaterSettings;
-  } catch {
-    return defaultWaterSettings;
-  }
+  const value = await invoke<unknown>("load_water");
+  if (value === null) return defaultWaterSettings;
+  const parsed = parseWaterSettings(value);
+  if (!parsed) throw new Error("Invalid water settings");
+  return parsed;
+}
+
+// Only the read-only island and preview may fall back when storage fails.
+export function loadWaterSettings(): Promise<WaterSettings> {
+  return loadWaterSettingsStrict().catch(() => defaultWaterSettings);
 }
 
 export async function saveWaterSettings(

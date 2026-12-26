@@ -22,4 +22,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 Other provider icons: Simple Icons, https://simpleicons.org/ (CC0-1.0), see SIMPLE-ICONS-LICENSE.md.
+Antigravity icon (antigravity.svg): Original minimalist vector mark created for this project (MIT License).
 Brand names and marks remain the property of their respective owners.

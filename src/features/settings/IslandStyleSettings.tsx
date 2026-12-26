@@ -1,3 +1,5 @@
+import { navigateRadioGroup } from "./ui/radioNavigation";
+import { RotateCcw } from "lucide-react";
 import { ColorPicker, Segmented, Space } from "antd";
 import { Section } from "./ui/Section";
 import {
@@ -87,6 +89,7 @@ export function IslandStyleSection({
           <div
             className="island-style-cards idle-style-cards"
             role="radiogroup"
+            onKeyDown={navigateRadioGroup}
             aria-label={t("收起样式")}
           >
             {idleStyles.map((style) => {
@@ -96,6 +99,7 @@ export function IslandStyleSection({
                   key={style}
                   type="button"
                   role="radio"
+                  tabIndex={on ? 0 : -1}
                   aria-checked={on}
                   aria-label={t(idleStyleLabels[style])}
                   disabled={!canEdit}
@@ -127,6 +131,7 @@ export function IslandStyleSection({
           <div
             className="island-style-cards"
             role="radiogroup"
+            onKeyDown={navigateRadioGroup}
             aria-label={t("展开样式")}
           >
             {expandedShapes.map((shape) => {
@@ -136,6 +141,7 @@ export function IslandStyleSection({
                   key={shape}
                   type="button"
                   role="radio"
+                  tabIndex={on ? 0 : -1}
                   aria-checked={on}
                   disabled={!canEdit}
                   className={`island-style-card ${on ? "is-on" : ""}`}
@@ -215,6 +221,7 @@ export function IslandStyleSection({
                 })
               }
             >
+              <RotateCcw size={13} aria-hidden="true" />
               {t("恢复默认配色")}
             </button>
           </div>
@@ -242,11 +249,11 @@ function IslandColorPicker({
       disabledAlpha
       disabledFormat
       format="hex"
-      onChange={(color) => onChange(color.toHexString())}
+      onChangeComplete={(color) => onChange(color.toHexString())}
     >
       <button type="button" className="island-color-field" disabled={disabled}>
-        {label}
         <span aria-hidden="true" style={{ backgroundColor: value }} />
+        {label}
       </button>
     </ColorPicker>
   );

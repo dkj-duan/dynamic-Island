@@ -1,10 +1,11 @@
 import {
+  Alert,
   App,
   Button,
   Card,
   Col,
   Form,
-  Input,
+  InputNumber,
   Modal,
   Popconfirm,
   Popover,
@@ -14,7 +15,13 @@ import {
   Switch,
   Typography,
 } from "antd";
-import { SettingOutlined } from "@ant-design/icons";
+import {
+  BellOutlined,
+  ClockCircleOutlined,
+  SettingOutlined,
+  AimOutlined,
+  CoffeeOutlined,
+} from "@ant-design/icons";
 import { useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
@@ -31,7 +38,7 @@ import {
 } from "../../domain/water";
 import {
   addWater,
-  loadWaterSettings,
+  loadWaterSettingsStrict,
   resetWater,
   saveWaterSettings,
 } from "../../services/waterRepository";
@@ -51,24 +58,42 @@ const hourOptions = (from: number, to: number) =>
     };
   });
 
-export function WaterSettings() {
+export function WaterSettings({
+  onGoalChange,
+}: {
+  onGoalChange: (goalMl: number) => void;
+}) {
   const { message } = App.useApp();
   const desktop = isTauri();
   const { stats, today } = useDailyStats(30);
   const [settings, setSettings] =
     useState<WaterSettingsValue>(defaultWaterSettings);
+  const [draft, setDraft] =
+    useState<{ [K in keyof WaterSettingsValue]: WaterSettingsValue[K] | null }>(
+      settings,
+    );
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [customMl, setCustomMl] = useState("300");
+  const [customAmount, setCustomAmount] = useState<number | null>(300);
   const [customOpen, setCustomOpen] = useState(false);
   const [drinkStatus, setDrinkStatus] = useState("");
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
+  const ready = loadStatus === "ready";
   const [busy, setBusy] = useState(false);
   const [added, setAdded] = useState(0);
 
   useEffect(() => {
     let active = true;
-    void loadWaterSettings().then((stored) => {
-      if (active) setSettings(stored);
-    });
+    void loadWaterSettingsStrict()
+      .then((stored) => {
+        if (!active) return;
+        setSettings(stored);
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (active) setLoadStatus("error");
+      });
     return () => {
       active = false;
     };
@@ -100,7 +125,8 @@ export function WaterSettings() {
   }
 
   async function save() {
-    const parsed = parseWaterSettings({ version: waterVersion, ...settings });
+    if (!ready || !desktop || busy) return;
+    const parsed = parseWaterSettings({ version: waterVersion, ...draft });
     if (!parsed) {
       message.error(t("喝水设置超出允许范围，未保存"));
       return;
@@ -108,6 +134,8 @@ export function WaterSettings() {
     setBusy(true);
     try {
       await saveWaterSettings(parsed);
+      setSettings(parsed);
+      onGoalChange(parsed.goalMl);
       await emitTo("island", "water-changed", {
         version: waterVersion,
         ...parsed,
@@ -130,23 +158,30 @@ export function WaterSettings() {
     }
   }
 
-  const customAmount = Number(customMl);
   const customValid =
-    Number.isInteger(customAmount) && customAmount >= 1 && customAmount <= 5000;
+    customAmount !== null &&
+    Number.isInteger(customAmount) &&
+    customAmount >= 1 &&
+    customAmount <= 5000;
+
+  if (loadStatus === "error") {
+    return (
+      <Alert
+        type="error"
+        showIcon
+        title={t(
+          "无法读取已保存的设置。为保护原有数据，已禁用保存。请重新打开此页再试。",
+        )}
+      />
+    );
+  }
+  if (!ready) return <Typography.Text>{t("正在读取设置…")}</Typography.Text>;
 
   return (
-    <div className="antd-stack is-fill">
+    <div className="antd-stack is-fill settings-detail health-page water-page">
       <Card className="antd-plain-card">
-        <Button
-          className="antd-hero-settings"
-          type="text"
-          icon={<SettingOutlined />}
-          aria-label={t("饮水设置")}
-          title={t("饮水设置")}
-          onClick={() => setSettingsOpen(true)}
-        />
-        <div className="settings-water-hero">
-          <div className="settings-water-glass-wrap">
+        <div className="health-hero">
+          <div className="health-art settings-water-glass-wrap">
             <WaterGlass
               percent={percent}
               tone={waterToneValue}
@@ -160,9 +195,9 @@ export function WaterSettings() {
               aria-hidden="true"
             />
           </div>
-          <div className="settings-water-copy">
+          <div className="health-copy">
             <span className="settings-eyebrow">{t("今日饮水")}</span>
-            <div className="settings-water-value">
+            <div className="health-value">
               <strong>{todayMl}</strong>
               <span>/ {settings.goalMl} ml</span>
             </div>
@@ -172,81 +207,120 @@ export function WaterSettings() {
             >
               <span style={{ width: `${percent}%` }} />
             </div>
-            <div className="settings-water-meta">
-              <span style={{ color: waterToneColor }}>{percent}%</span>
-              <i aria-hidden="true" />
+            <div className="health-meta">
+              <span
+                className="health-pill"
+                style={{
+                  color: `color-mix(in srgb, ${waterToneColor} 52%, var(--settings-text-strong))`,
+                }}
+              >
+                {percent}%
+              </span>
+
               <span>
                 {cups} {t("杯")}
               </span>
-              <i aria-hidden="true" />
-              <span style={reached ? { color: waterToneColor } : undefined}>
+
+              <span className={reached ? "is-reached" : undefined}>
                 {reached
                   ? t("今日目标已完成")
                   : `${t("还差")} ${settings.goalMl - todayMl} ml`}
               </span>
             </div>
-          </div>
-          <div className="settings-water-actions">
-            <Button
-              type="primary"
-              disabled={!desktop}
-              onClick={() => void drink(settings.cupMl)}
-            >
-              <img
-                className="water-drop-btn"
-                src={waterDrop}
-                alt=""
-                aria-hidden="true"
+            <div className="health-actions">
+              <Button
+                type="primary"
+                disabled={!desktop}
+                onClick={() => void drink(settings.cupMl)}
+              >
+                <img
+                  className="water-drop-btn"
+                  src={waterDrop}
+                  alt=""
+                  aria-hidden="true"
+                />
+                {t("喝一杯")} · {settings.cupMl} ml
+              </Button>
+              <Popover
+                trigger="click"
+                placement="bottomRight"
+                open={customOpen}
+                onOpenChange={setCustomOpen}
+                title={t("请输入 1–5000 毫升")}
+                content={
+                  <Space.Compact>
+                    <InputNumber<number>
+                      min={1}
+                      max={5000}
+                      precision={0}
+                      placeholder="1–5000"
+                      aria-label={t("自定义毫升")}
+                      value={customAmount}
+                      onChange={setCustomAmount}
+                      onPressEnter={() => {
+                        if (!customValid) {
+                          setDrinkStatus(t("请输入 1–5000 毫升"));
+                          return;
+                        }
+                        void drink(customAmount);
+                        setCustomOpen(false);
+                      }}
+                      style={{ width: 96 }}
+                    />
+                    <Button
+                      type="primary"
+                      disabled={!desktop || !customValid}
+                      onClick={() => {
+                        if (!customValid) return;
+                        void drink(customAmount);
+                        setCustomOpen(false);
+                      }}
+                    >
+                      {t("添加")}
+                    </Button>
+                  </Space.Compact>
+                }
+              >
+                <Button disabled={!desktop}>{t("自定义毫升")}</Button>
+              </Popover>
+              <Button
+                type="default"
+                icon={<SettingOutlined />}
+                aria-label={t("饮水设置")}
+                title={t("饮水设置")}
+                onClick={() => {
+                  setDraft(settings);
+                  setSettingsOpen(true);
+                }}
               />
-              {t("喝一杯")} · {settings.cupMl} ml
-            </Button>
-            <Popover
-              trigger="click"
-              placement="bottomRight"
-              open={customOpen}
-              onOpenChange={setCustomOpen}
-              title={t("自定义毫升")}
-              content={
-                <Space.Compact>
-                  <Input
-                    inputMode="numeric"
-                    maxLength={4}
-                    placeholder="300"
-                    aria-label={t("自定义毫升")}
-                    value={customMl}
-                    onChange={(event) =>
-                      setCustomMl(event.target.value.replace(/\D/g, ""))
-                    }
-                    onPressEnter={() => {
-                      if (!customValid) {
-                        setDrinkStatus(t("请输入 1–5000 毫升"));
-                        return;
-                      }
-                      void drink(customAmount);
-                      setCustomOpen(false);
-                    }}
-                    style={{ width: 96 }}
-                  />
-                  <Button
-                    type="primary"
-                    disabled={!desktop || !customValid}
-                    onClick={() => {
-                      void drink(customAmount);
-                      setCustomOpen(false);
-                    }}
-                  >
-                    {t("添加")}
-                  </Button>
-                </Space.Compact>
-              }
-            >
-              <Button disabled={!desktop}>{t("自定义毫升")}</Button>
-            </Popover>
-            {drinkStatus && (
-              <Typography.Text type="warning" className="settings-water-status">
-                {drinkStatus}
-              </Typography.Text>
-            )}
+              {drinkStatus && (
+                <Typography.Text
+                  type="warning"
+                  className="settings-water-status"
+                >
+                  {drinkStatus}
+                </Typography.Text>
+              )}
+            </div>
+          </div>
+          <div className="health-chips">
+            <span title={t("每日目标（毫升）")}>
+              <AimOutlined /> {settings.goalMl} ml
+            </span>
+            <span title={t("每杯水量（毫升）")}>
+              <CoffeeOutlined /> {settings.cupMl} ml
+            </span>
+            <span title={t("提醒间隔（分钟）")}>
+              <BellOutlined />{" "}
+              {settings.enabled
+                ? `${settings.reminderMinutes} ${t("分钟")}`
+                : t("已关闭")}
+            </span>
+            <span title={t("提醒时段")}>
+              <ClockCircleOutlined />{" "}
+              {String(settings.activeStart).padStart(2, "0")}:00 –{" "}
+              {String(settings.activeEnd).padStart(2, "0")}:00
+            </span>
           </div>
         </div>
       </Card>
@@ -282,13 +356,18 @@ export function WaterSettings() {
       </Section>
 
       <Modal
+        centered
+        className="detail-modal"
         open={settingsOpen}
         title={t("饮水设置")}
         okText={t("保存")}
         cancelText={t("取消")}
         confirmLoading={busy}
+        okButtonProps={{ disabled: !desktop || !ready }}
         width={520}
-        onCancel={() => setSettingsOpen(false)}
+        onCancel={() => {
+          if (!busy) setSettingsOpen(false);
+        }}
         onOk={() => void save()}
         destroyOnHidden
         footer={(_, { OkBtn, CancelBtn }) => (
@@ -301,7 +380,7 @@ export function WaterSettings() {
               okButtonProps={{ danger: true }}
               onConfirm={() => void resetToday()}
             >
-              <Button danger type="text">
+              <Button danger type="text" disabled={!desktop || busy}>
                 {t("重置今日饮水")}
               </Button>
             </Popconfirm>
@@ -315,50 +394,46 @@ export function WaterSettings() {
         <Form layout="vertical" requiredMark={false}>
           <Row gutter={12}>
             <Col span={12}>
-              <Form.Item label={t("每日目标（毫升）")}>
-                <Input
-                  inputMode="numeric"
-                  maxLength={5}
+              <Form.Item label={t("每日目标（毫升）")} extra="500–10000">
+                <InputNumber<number>
+                  min={500}
+                  max={10000}
+                  precision={0}
+                  style={{ width: "100%" }}
                   disabled={!desktop}
-                  value={settings.goalMl}
-                  onChange={(event) =>
-                    setSettings((current) => ({
-                      ...current,
-                      goalMl: Number(event.target.value.replace(/\D/g, "")),
-                    }))
+                  value={draft.goalMl}
+                  onChange={(value) =>
+                    setDraft((current) => ({ ...current, goalMl: value }))
                   }
                 />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item label={t("每杯水量（毫升）")}>
-                <Input
-                  inputMode="numeric"
-                  maxLength={4}
+              <Form.Item label={t("每杯水量（毫升）")} extra="50–2000">
+                <InputNumber<number>
+                  min={50}
+                  max={2000}
+                  precision={0}
+                  style={{ width: "100%" }}
                   disabled={!desktop}
-                  value={settings.cupMl}
-                  onChange={(event) =>
-                    setSettings((current) => ({
-                      ...current,
-                      cupMl: Number(event.target.value.replace(/\D/g, "")),
-                    }))
+                  value={draft.cupMl}
+                  onChange={(value) =>
+                    setDraft((current) => ({ ...current, cupMl: value }))
                   }
                 />
               </Form.Item>
             </Col>
           </Row>
-          <Form.Item label={t("提醒间隔（分钟）")}>
-            <Input
-              inputMode="numeric"
-              disabled={!desktop || !settings.enabled}
-              value={settings.reminderMinutes}
-              onChange={(event) =>
-                setSettings((current) => ({
-                  ...current,
-                  reminderMinutes: Number(
-                    event.target.value.replace(/\D/g, ""),
-                  ),
-                }))
+          <Form.Item label={t("提醒间隔（分钟）")} extra={t("至少 1 分钟")}>
+            <InputNumber<number>
+              min={1}
+              max={Number.MAX_SAFE_INTEGER}
+              precision={0}
+              style={{ width: "100%" }}
+              disabled={!desktop || !draft.enabled}
+              value={draft.reminderMinutes}
+              onChange={(value) =>
+                setDraft((current) => ({ ...current, reminderMinutes: value }))
               }
             />
           </Form.Item>
@@ -366,11 +441,11 @@ export function WaterSettings() {
             <Col span={12}>
               <Form.Item label={t("提醒开始时间")}>
                 <Select
-                  value={String(settings.activeStart)}
-                  disabled={!desktop || !settings.enabled}
+                  value={String(draft.activeStart)}
+                  disabled={!desktop || !draft.enabled}
                   options={hourOptions(0, 23)}
                   onChange={(value) =>
-                    setSettings((current) => ({
+                    setDraft((current) => ({
                       ...current,
                       activeStart: Number(value),
                     }))
@@ -381,11 +456,11 @@ export function WaterSettings() {
             <Col span={12}>
               <Form.Item label={t("提醒结束时间")}>
                 <Select
-                  value={String(settings.activeEnd)}
-                  disabled={!desktop || !settings.enabled}
+                  value={String(draft.activeEnd)}
+                  disabled={!desktop || !draft.enabled}
                   options={hourOptions(1, 24)}
                   onChange={(value) =>
-                    setSettings((current) => ({
+                    setDraft((current) => ({
                       ...current,
                       activeEnd: Number(value),
                     }))
@@ -402,10 +477,10 @@ export function WaterSettings() {
               </span>
             </div>
             <Switch
-              checked={settings.enabled}
+              checked={!!draft.enabled}
               disabled={!desktop}
               onChange={(checked) =>
-                setSettings((current) => ({ ...current, enabled: checked }))
+                setDraft((current) => ({ ...current, enabled: checked }))
               }
             />
           </div>

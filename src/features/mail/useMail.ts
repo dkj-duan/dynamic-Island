@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { MailAccount, MailNotice } from "./types";
 
@@ -25,6 +25,7 @@ export function useMail({ highlightSeconds }: { highlightSeconds: number }) {
     setHighlight(false);
   }, []);
   useEffect(() => {
+    if (!isTauri()) return;
     let active = true;
     let running = false;
     let requested = false;
@@ -40,11 +41,12 @@ export function useMail({ highlightSeconds }: { highlightSeconds: number }) {
       try {
         const accounts = await invoke<MailAccount[]>("list_mail_accounts");
         if (!active) return;
-        setRecent((current) =>
-          current.filter((item) =>
+        setRecent((current) => {
+          const kept = current.filter((item) =>
             accounts.some((account) => account.id === item.accountId),
-          ),
-        );
+          );
+          return kept.length === current.length ? current : kept;
+        });
         async function pollAccount(account: MailAccount) {
           try {
             const notices = await invoke<MailNotice[]>("poll_mail", {
@@ -96,13 +98,14 @@ export function useMail({ highlightSeconds }: { highlightSeconds: number }) {
         else dispose();
       })
       .catch((error) => console.error("邮箱更新监听失败", error));
-    const expiry = window.setInterval(
-      () =>
-        setRecent((current) =>
-          current.filter((item) => item.expiresAt > Date.now()),
-        ),
-      10_000,
-    );
+    const expiry = window.setInterval(() => {
+      const now = Date.now();
+      setRecent((current) =>
+        current.some((item) => item.expiresAt <= now)
+          ? current.filter((item) => item.expiresAt > now)
+          : current,
+      );
+    }, 10_000);
     void poll();
     return () => {
       active = false;

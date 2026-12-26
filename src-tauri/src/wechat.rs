@@ -109,9 +109,15 @@ fn activate_wechat() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_wechat_notifications(app: tauri::AppHandle, enabled: bool) {
+pub fn set_wechat_notifications(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    crate::require_window(&window, &["island"])?;
     if ENABLED.swap(enabled, Ordering::SeqCst) != enabled {
         GENERATION.fetch_add(1, Ordering::SeqCst);
+        crate::background::changed();
     }
     #[cfg(target_os = "windows")]
     if enabled && !STARTED.swap(true, Ordering::SeqCst) {
@@ -119,6 +125,7 @@ pub fn set_wechat_notifications(app: tauri::AppHandle, enabled: bool) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = (app, &STARTED);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -143,20 +150,16 @@ fn worker(app: tauri::AppHandle) {
         let mut initialized = false;
         let mut generation = GENERATION.load(Ordering::SeqCst);
         let mut process_id = 0;
-        loop {
+        let mut owner = crate::process_window::OwnerCache::default();
+        while crate::background::wait_until(|| ENABLED.load(Ordering::SeqCst)) {
             let current_generation = GENERATION.load(Ordering::SeqCst);
             if current_generation != generation {
                 previous.clear();
+                owner = crate::process_window::OwnerCache::default();
                 initialized = false;
                 generation = current_generation;
             }
-            if !ENABLED.load(Ordering::SeqCst) {
-                previous.clear();
-                initialized = false;
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
-            }
-            if let Some((pid, rows)) = scan(&automation) {
+            if let Some((pid, rows)) = scan(&automation, &mut owner) {
                 if process_id != pid {
                     previous.clear();
                     initialized = false;
@@ -195,7 +198,9 @@ fn worker(app: tauri::AppHandle) {
                     initialized = true;
                 }
             }
-            std::thread::sleep(Duration::from_millis(1500));
+            crate::background::sleep_while(Duration::from_millis(1500), || {
+                generation == GENERATION.load(Ordering::SeqCst)
+            });
         }
     }
     unsafe { CoUninitialize() };
@@ -274,41 +279,17 @@ fn parse_session(raw: &str) -> Option<Session> {
 #[cfg(target_os = "windows")]
 fn scan(
     automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+    owner: &mut crate::process_window::OwnerCache,
 ) -> Option<(u32, Vec<(String, Session)>)> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
     use windows::Win32::UI::Accessibility::{TreeScope_Children, TreeScope_Descendants};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-    use windows::core::{PWSTR, w};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows::core::w;
     unsafe {
         let hwnd = FindWindowW(None, w!("微信")).ok()?;
         if scan_paused(hwnd) {
             return None;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path = [0u16; 1024];
-        let mut length = path.len() as u32;
-        let query = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(process);
-        query.ok()?;
-        let path = String::from_utf16_lossy(&path[..length as usize]);
-        if !path
-            .rsplit(['\\', '/'])
-            .next()?
-            .eq_ignore_ascii_case("Weixin.exe")
-        {
-            return None;
-        }
+        let pid = owner.verified_pid(hwnd, "Weixin.exe")?;
         let root = automation.ElementFromHandle(hwnd).ok()?;
         let condition = automation.CreateTrueCondition().ok()?;
         if scan_paused(hwnd) {

@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useEffectEvent,
+  useMemo,
   useLayoutEffect,
   useRef,
   useState,
@@ -15,13 +17,27 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  MicOff,
+  Moon,
+  Pin,
+  PinOff,
   RefreshCw,
   Trash2,
 } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, emitTo } from "@tauri-apps/api/event";
-import { defaultAppearance, parseAppearance } from "../../domain/settings";
+import {
+  defaultAppearance,
+  parseAppearance,
+  visibleIslandPages,
+} from "../../domain/settings";
+import { perfWidgetSummary } from "../../domain/perf";
 import { loadAppearance } from "../../services/settingsRepository";
+import {
+  playReminderCue,
+  setWhiteNoise,
+  stopWhiteNoise,
+} from "../../services/sound";
 import { isLargeDisplay, watchDisplayTier } from "../../services/display";
 import type { IdleData } from "./idleWidgetData";
 import { islandColorStyle } from "./islandColors";
@@ -55,6 +71,18 @@ import { useExpandCollapse } from "./useExpandCollapse";
 import { useIslandPeek } from "./useIslandPeek";
 import { applyMotionTokens } from "./motion";
 import { ReminderBeam } from "./ReminderBeam";
+import { IslandContextMenu, type ContextMenuState } from "./IslandContextMenu";
+import {
+  buildHotkeyPayload,
+  capsuleProgressInfo,
+  isEditableTarget,
+  isWhiteNoiseActive,
+  pageTransitionDirection,
+  resolveActiveTab,
+  shouldPlaySoundCue,
+  tabForNumberKey,
+  type PageTransitionDirection,
+} from "./islandHelpers";
 import { WaterPage } from "./WaterPage";
 import { SedentaryPage } from "./SedentaryPage";
 import { QuotaPage } from "./QuotaPage";
@@ -84,11 +112,11 @@ import { setLanguage, t } from "../../services/i18n";
 import waterDrop from "../../assets/water-drop.webp";
 import sedentaryChair from "../../assets/island/away-chair.png";
 
-/** Display labels for the watched chat apps, keyed by notification source. */
-const MESSAGE_SOURCE_LABELS: Record<"wechat" | "qq", string> = {
-  wechat: "微信",
-  qq: "QQ",
-};
+function messageLabel(source: "wechat" | "qq", preview = false) {
+  if (source === "wechat")
+    return preview ? t("微信演示提醒，点击查看") : t("有微信提醒，点击查看");
+  return preview ? t("QQ演示提醒，点击查看") : t("有QQ提醒，点击查看");
+}
 
 /** The compact row and up to two 30px message marks share this width; the
  *  440px island viewport still leaves room for the fading outer shadow. */
@@ -101,6 +129,23 @@ export function IslandWindow() {
         () => {},
       );
   }, []);
+  // Fullscreen avoidance: the native watcher hides the window while a
+  // fullscreen app owns the screen; reminders must not auto-expand then.
+  const [fullscreenHidden, setFullscreenHidden] = useState(false);
+  // The island is a big transparent surface with looping mascot, cover and
+  // wave animations. While it is not on screen (browser tab or window hidden,
+  // fullscreen app in front) those loops only burn GPU time, so a data
+  // attribute lets island.css pause every animation.
+  const [documentHidden, setDocumentHidden] = useState(() => document.hidden);
+  useLayoutEffect(() => {
+    applyMotionTokens();
+  }, []);
+  useEffect(() => {
+    const onVisibility = () => setDocumentHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+  const appHidden = documentHidden || fullscreenHidden;
   const ai = useAiQuota();
   const reloadAiQuota = ai.reload;
   const pinnedAi = ai.accounts.find((account) => account.pinned);
@@ -120,6 +165,22 @@ export function IslandWindow() {
   const [mailIndex, setMailIndex] = useState(0);
   const [appearance, setAppearance] = useState(defaultAppearance);
   const [taskbarActive, setTaskbarActive] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [whiteNoiseMutedFor, setWhiteNoiseMutedFor] = useState<
+    (typeof appearance)["whiteNoise"] | null
+  >(null);
+  const whiteNoiseMuted =
+    appearance.whiteNoise !== "none" &&
+    whiteNoiseMutedFor === appearance.whiteNoise;
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  // The tray owns DND. Delayed full appearance events must not roll it back.
+  const [nativeDnd, setNativeDnd] = useState<boolean | null>(null);
+  const effectiveDnd = nativeDnd ?? appearance.dndEnabled;
+  const visiblePages = useMemo(
+    () => visibleIslandPages(appearance),
+    [appearance],
+  );
   const {
     recent: recentMail,
     highlight: mailHighlight,
@@ -127,6 +188,10 @@ export function IslandWindow() {
   } = useMail({ highlightSeconds: appearance.reminderDisplaySeconds });
   const selectedMail = recentMail[Math.min(mailIndex, recentMail.length - 1)];
   const capsuleMail = recentMail[0];
+  const visibleCapsuleMail =
+    capsuleMail && effectiveDnd
+      ? { ...capsuleMail, code: null, subject: t("新邮件") }
+      : (capsuleMail ?? null);
   const capsuleCopied =
     !!capsuleMail?.code &&
     copyStatus?.code === capsuleMail.code &&
@@ -151,6 +216,9 @@ export function IslandWindow() {
   } = useSystemNotice({
     notificationSeconds: appearance.noticeDisplaySeconds,
     sources: appearance.notificationSources,
+    statusFilters: appearance.statusNoticeFilters,
+    blockedApps: appearance.notificationBlockedApps,
+    dndEnabled: effectiveDnd,
   });
   // The capsule's message mark aggregates every watched source: it shows the
   // latest arrival's icon while any source still waits to be viewed.
@@ -199,7 +267,7 @@ export function IslandWindow() {
     presetMilliseconds,
     pauseOrResumeTimer,
     extendOneMinute,
-  } = useIslandTimer();
+  } = useIslandTimer(appHidden);
   const dailyStats = useDailyStats(30);
   const todayStat = dailyStats.stats.find(
     (stat) => stat.day === dailyStats.today,
@@ -249,10 +317,15 @@ export function IslandWindow() {
     appearance.reminderDisplaySeconds,
     todaySedentaryBreaks,
   );
-  const mediaState = useIslandMedia();
+  const mediaState = useIslandMedia(appHidden);
   const { media, mediaKey, artwork, mediaPosition, currentLyric } = mediaState;
   const [mediaBadge, setMediaBadge] = useState<MediaBadge>("quota");
   const [activeTab, setActiveTab] = useState<IslandTab>("timer");
+  const [pageDirection, setPageDirection] =
+    useState<PageTransitionDirection>("none");
+  const effectiveTab = resolveActiveTab(activeTab, visiblePages);
+  const effectivePageDirection: PageTransitionDirection =
+    activeTab === effectiveTab ? pageDirection : "none";
   const [error, setError] = useState("");
   // Failure banners are hints, not persistent states; a fresh error restarts
   // the window, and clearing it frees the capsule for the next message.
@@ -264,12 +337,14 @@ export function IslandWindow() {
   // Hidden WeChat messages use only the attention icon; other hidden
   // notifications still show the app name with a generic label.
   const noticePolicy = notificationDisplayPolicy(notice?.source, appearance);
+  const effectiveNoticeShowText = noticePolicy.showText && !effectiveDnd;
   const displayNotice =
     notice &&
     notice.kind === "notification" &&
-    !shouldShowNotificationFlash(notice.source, noticePolicy.showText)
+    (effectiveDnd ||
+      !shouldShowNotificationFlash(notice.source, effectiveNoticeShowText))
       ? null
-      : notice && notice.kind === "notification" && !noticePolicy.showText
+      : notice && notice.kind === "notification" && !effectiveNoticeShowText
         ? { ...notice, value: t("新通知") }
         : notice;
   const display = selectIslandDisplay({
@@ -296,23 +371,6 @@ export function IslandWindow() {
     displayNotice?.value ?? "",
     displayNotice?.eventId,
   );
-  // Fullscreen avoidance: the native watcher hides the window while a
-  // fullscreen app owns the screen; reminders must not auto-expand then.
-  const [fullscreenHidden, setFullscreenHidden] = useState(false);
-  // The island is a big transparent surface with looping mascot, cover and
-  // wave animations. While it is not on screen (browser tab or window hidden,
-  // fullscreen app in front) those loops only burn GPU time, so a data
-  // attribute lets island.css pause every animation.
-  const [documentHidden, setDocumentHidden] = useState(false);
-  useLayoutEffect(() => {
-    applyMotionTokens();
-  }, []);
-  useEffect(() => {
-    const onVisibility = () => setDocumentHidden(document.hidden);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
-  const appHidden = documentHidden || fullscreenHidden;
   useEffect(() => {
     void invoke("set_fullscreen_avoid", {
       enabled: appearance.fullscreenAvoid,
@@ -324,7 +382,9 @@ export function IslandWindow() {
     void listen<boolean>(
       "fullscreen-changed",
       ({ payload }) => {
-        if (active) setFullscreenHidden(!!payload);
+        if (!active) return;
+        setFullscreenHidden(!!payload);
+        if (payload) setContextMenu(null);
       },
       { target: "island" },
     )
@@ -343,6 +403,8 @@ export function IslandWindow() {
     appearance.idleWidgets.includes("mascot");
   const {
     expanded,
+    transitioning,
+    passiveExpansion,
     panel,
     notePageSwitch,
     handleToggleClick,
@@ -359,8 +421,8 @@ export function IslandWindow() {
   } = useExpandCollapse({
     expandTrigger: appearance.expandTrigger,
     autoCollapseSeconds: appearance.autoCollapseSeconds,
-    reminderAutoExpand: appearance.reminderAutoExpand,
-    noticeAutoExpand: noticePolicy.expand,
+    reminderAutoExpand: appearance.reminderAutoExpand && !effectiveDnd,
+    noticeAutoExpand: noticePolicy.expand && !effectiveDnd,
     noticeDisplaySeconds: noticePolicy.seconds,
     reminderDisplaySeconds: appearance.reminderDisplaySeconds,
     fullscreenSuppressed: fullscreenHidden,
@@ -371,12 +433,131 @@ export function IslandWindow() {
     onError: (message) => setError(message),
     alertToken,
     alertKind,
-    blockHoverExpand: shouldBlockHoverExpansion(display, displayNotice?.kind),
+    blockHoverExpand:
+      !!contextMenu || shouldBlockHoverExpansion(display, displayNotice?.kind),
+    pinned,
+    extraBoundsRef: contextMenuRef,
+    extraBoundsActive: contextMenu !== null,
   });
+  const effectivePinned = expanded && pinned;
+  // Bidirectional DND sync with tray menu and settings window.
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
-    void invoke("set_taskbar_mode", { enabled: appearance.taskbarMode })
+    let unlisten: (() => void) | undefined;
+    let received = false;
+    void listen<boolean>("dnd-changed", ({ payload }) => {
+      received = true;
+      if (active) setNativeDnd(payload);
+    })
+      .then(async (dispose) => {
+        if (!active) return dispose();
+        unlisten = dispose;
+        const current = await invoke<boolean>("get_dnd_mode");
+        if (active && !received) setNativeDnd(current);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+  function toggleDnd(next?: boolean) {
+    const enabled = next ?? !effectiveDnd;
+    if (!isTauri()) setNativeDnd(enabled);
+    if (isTauri()) {
+      void invoke("set_dnd_mode", { enabled }).catch(() => {
+        setError(t("操作失败，请重试"));
+      });
+    }
+  }
+  async function toggleMicMute() {
+    if (!isTauri()) return;
+    try {
+      await invoke<boolean>("toggle_microphone_mute");
+    } catch {
+      setError(t("无法切换麦克风静音"));
+    }
+  }
+  // Sound cues on rising edges (timer finish, water/sedentary reminder).
+  const prevTimerStatusRef = useRef(timer.status);
+  useEffect(() => {
+    const previous = prevTimerStatusRef.current;
+    prevTimerStatusRef.current = timer.status;
+    if (
+      previous === "running" &&
+      timer.status === "finished" &&
+      shouldPlaySoundCue(appearance.soundEnabled, effectiveDnd)
+    ) {
+      playReminderCue(
+        isPomodoroMode ? "pomodoro" : "countdown",
+        appearance.soundVolume,
+      );
+    }
+  }, [
+    timer.status,
+    isPomodoroMode,
+    appearance.soundEnabled,
+    appearance.soundVolume,
+    effectiveDnd,
+  ]);
+  const prevWaterReminderRef = useRef(waterReminder);
+  useEffect(() => {
+    const previous = prevWaterReminderRef.current;
+    prevWaterReminderRef.current = waterReminder;
+    if (
+      !previous &&
+      waterReminder &&
+      shouldPlaySoundCue(appearance.soundEnabled, effectiveDnd)
+    ) {
+      playReminderCue("water", appearance.soundVolume);
+    }
+  }, [
+    waterReminder,
+    appearance.soundEnabled,
+    appearance.soundVolume,
+    effectiveDnd,
+  ]);
+  const prevSedentaryReminderRef = useRef(sedentaryReminder);
+  useEffect(() => {
+    const previous = prevSedentaryReminderRef.current;
+    prevSedentaryReminderRef.current = sedentaryReminder;
+    if (
+      !previous &&
+      sedentaryReminder &&
+      shouldPlaySoundCue(appearance.soundEnabled, effectiveDnd)
+    ) {
+      playReminderCue("sedentary", appearance.soundVolume);
+    }
+  }, [
+    sedentaryReminder,
+    appearance.soundEnabled,
+    appearance.soundVolume,
+    effectiveDnd,
+  ]);
+  // Pomodoro white noise follows active focus sessions and stops cleanly on pause/finish/DND/unmount.
+  const whiteNoiseRunning = isWhiteNoiseActive(
+    appearance.whiteNoise,
+    timer.status,
+    timerMode,
+    effectiveDnd,
+    whiteNoiseMuted,
+  );
+  useEffect(() => {
+    setWhiteNoise(
+      appearance.whiteNoise,
+      whiteNoiseRunning,
+      appearance.soundVolume,
+    );
+  }, [appearance.whiteNoise, whiteNoiseRunning, appearance.soundVolume]);
+  useEffect(() => () => stopWhiteNoise(), []);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void invoke("set_taskbar_mode", {
+      enabled: appearance.taskbarMode,
+      monitorId: appearance.targetMonitorId ?? "",
+    })
       .then(() => {
         if (active) setTaskbarActive(appearance.taskbarMode);
       })
@@ -389,18 +570,26 @@ export function IslandWindow() {
     return () => {
       active = false;
     };
-  }, [appearance.taskbarMode]);
+  }, [appearance.taskbarMode, appearance.targetMonitorId]);
   // Global hotkeys re-apply whenever the switches change; combos another
   // program already holds come back as failures and are surfaced in settings.
   useEffect(() => {
     void invoke("apply_hotkeys", {
-      config: {
-        focus: appearance.hotkeyFocus,
-        water: appearance.hotkeyWater,
-        island: appearance.hotkeyIsland,
-      },
+      config: buildHotkeyPayload({
+        hotkeyFocus: appearance.hotkeyFocus,
+        hotkeyWater: appearance.hotkeyWater,
+        hotkeyIsland: appearance.hotkeyIsland,
+        hotkeyMicMute: appearance.hotkeyMicMute,
+        hotkeyDnd: appearance.hotkeyDnd,
+      }),
     }).catch(() => {});
-  }, [appearance.hotkeyFocus, appearance.hotkeyWater, appearance.hotkeyIsland]);
+  }, [
+    appearance.hotkeyFocus,
+    appearance.hotkeyWater,
+    appearance.hotkeyIsland,
+    appearance.hotkeyMicMute,
+    appearance.hotkeyDnd,
+  ]);
   // Notification forwarding follows the settings switch; the island applies
   // the runtime flag on every change, including startup.
   useEffect(() => {
@@ -441,7 +630,12 @@ export function IslandWindow() {
         void drinkWater(water.cupMl);
       } else if (action === "island") {
         // The pointer is wherever it was; engagement starts on first touch.
+        if (expanded) setPinned(false);
         void toggleExpanded(false, false);
+      } else if (action === "micMute") {
+        void toggleMicMute();
+      } else if (action === "dnd") {
+        toggleDnd();
       }
     };
   });
@@ -465,43 +659,106 @@ export function IslandWindow() {
       unlisten?.();
     };
   }, []);
-  const deviceState = useAudioDevices(expanded && activeTab === "device");
-  function selectPage(tab: IslandTab) {
-    setActiveTab(tab);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // Passive reminders must leave the foreground application alone.
+    if (!expanded || passiveExpansion) return;
+    detailsRef.current?.focus({ preventScroll: true });
+  }, [expanded, passiveExpansion]);
+  const deviceState = useAudioDevices(expanded && effectiveTab === "device");
+  function selectPage(tab: IslandTab, explicitDirection?: "next" | "prev") {
+    const resolved = resolveActiveTab(tab, visiblePages);
+    setPageDirection(
+      pageTransitionDirection(
+        effectiveTab,
+        resolved,
+        visiblePages,
+        explicitDirection,
+      ),
+    );
+    setActiveTab(resolved);
     notePageSwitch();
-    if (tab === "messages") {
+    if (resolved === "messages") {
       for (const source of ["wechat", "qq"] as const) {
         acknowledgeMessages(source, messageAttention[source]?.id ?? null);
       }
     }
-    if (tab === "mail") {
+    if (resolved === "mail") {
       setMailIndex(0);
       setCopyStatus(null);
     }
   }
   function cyclePage(direction: 1 | -1) {
-    const index = ISLAND_PAGES.findIndex((page) => page.id === activeTab);
+    if (visiblePages.length === 0) return;
+    const index = Math.max(0, visiblePages.indexOf(effectiveTab));
     const next =
-      (index + direction + ISLAND_PAGES.length) % ISLAND_PAGES.length;
-    selectPage(ISLAND_PAGES[next].id);
+      (index + direction + visiblePages.length) % visiblePages.length;
+    selectPage(visiblePages[next], direction > 0 ? "next" : "prev");
+  }
+  function handleTabKey(event: React.KeyboardEvent, index: number) {
+    const count = visiblePages.length;
+    if (count === 0) return;
+    let next: number;
+    let direction: "next" | "prev" | undefined;
+    switch (event.key) {
+      case "ArrowLeft":
+        next = (index + count - 1) % count;
+        direction = "prev";
+        break;
+      case "ArrowRight":
+        next = (index + 1) % count;
+        direction = "next";
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = count - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const tab = visiblePages[next];
+    selectPage(tab, direction);
+    document
+      .getElementById(`island-tab-${tab}`)
+      ?.focus({ preventScroll: true });
   }
   const lastPageWheel = useRef(0);
   function handlePageWheel(event: React.WheelEvent) {
     if (!expanded) return;
     const target = event.target as HTMLElement;
     // Sliders and text fields keep their own wheel behaviour.
-    if (target.closest("input, textarea, select, .island-notice-text")) return;
+    if (
+      target.closest(
+        "input, textarea, select, .island-notice-text, .countdown-list",
+      )
+    )
+      return;
     if (Math.abs(event.deltaY) < 6) return;
-    const now = Date.now();
-    if (now - lastPageWheel.current < 260) return;
-    lastPageWheel.current = now;
+    if (event.timeStamp - lastPageWheel.current < 260) return;
+    lastPageWheel.current = event.timeStamp;
     cyclePage(event.deltaY > 0 ? 1 : -1);
+  }
+  const lastVolumeWheel = useRef(0);
+  function handleCapsuleWheel(event: React.WheelEvent) {
+    if (expanded || !appearance.scrollVolumeEnabled || contextMenu) return;
+    if (Math.abs(event.deltaY) < 4) return;
+    if (event.timeStamp - lastVolumeWheel.current < 120) return;
+    lastVolumeWheel.current = event.timeStamp;
+    if (isTauri()) {
+      void invoke<number>("adjust_system_volume", {
+        delta: event.deltaY < 0 ? 4 : -4,
+      }).catch(() => {});
+    }
   }
   // Opening the quota page pulls fresh numbers instead of showing up to two
   // minutes of stale data.
   useEffect(() => {
-    if (expanded && activeTab === "ai") void reloadAiQuota();
-  }, [expanded, activeTab, reloadAiQuota]);
+    if (expanded && effectiveTab === "ai") void reloadAiQuota();
+  }, [expanded, effectiveTab, reloadAiQuota]);
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -576,47 +833,88 @@ export function IslandWindow() {
   // one (by click or by hover) must land on that page instead of the last tab.
   function openReminderPage(acknowledge = true) {
     if (expanded) return;
+    setPageDirection("none");
     if (display === "mail") {
-      setActiveTab("mail");
+      setActiveTab(resolveActiveTab("mail", visiblePages));
       setMailIndex(0);
       setCopyStatus(null);
       // A user opening the panel counts as handling the reminder; an
       // automatic expansion must keep it alive.
       if (acknowledge) dismissHighlight();
     } else if (display === "water" || display === "waterLogged") {
-      setActiveTab("water");
+      setActiveTab(resolveActiveTab("water", visiblePages));
     } else if (display === "sedentary" || display === "sedentaryLogged") {
-      setActiveTab("sedentary");
+      setActiveTab(resolveActiveTab("sedentary", visiblePages));
     } else if (display === "notice" && displayNotice?.kind === "notification") {
       const source = displayNotice.source;
       const target =
         source === "wechat" || source === "qq" ? "messages" : "notice";
-      setActiveTab(target);
+      setActiveTab(resolveActiveTab(target, visiblePages));
       if (acknowledge && (source === "wechat" || source === "qq")) {
         acknowledgeMessages(source, messages[source][0]?.id ?? null);
       }
     } else if (display === "finished") {
-      setActiveTab("timer");
+      setActiveTab(resolveActiveTab("timer", visiblePages));
     }
   }
+  const escapePending = useRef(false);
+  const collapseFromKeyboard = useEffectEvent(() => {
+    if (!expanded) return;
+    setPinned(false);
+    if (transitioning) {
+      escapePending.current = true;
+      return;
+    }
+    void toggleExpanded().then((collapsed) => {
+      if (collapsed && !passiveExpansion)
+        toggleRef.current?.focus({ preventScroll: true });
+    });
+  });
   useEffect(() => {
-    if (!alertKind) return;
+    // The native transition rejects toggles until the opening morph finishes.
+    if (!transitioning && escapePending.current) {
+      escapePending.current = false;
+      collapseFromKeyboard();
+    }
+  }, [transitioning]);
+  const onEscape = useEffectEvent(() => {
+    if (alertKind === "timer") resetTimer();
+    else if (alertKind === "mail") dismissHighlight();
+    else if (alertKind === "water") setWaterReminder(false);
+    else if (alertKind === "sedentary") setSedentaryReminder(false);
+    collapseFromKeyboard();
+  });
+  const onNumberShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      !expanded ||
+      contextMenu ||
+      event.repeat ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey
+    ) {
+      return;
+    }
+    if (
+      isEditableTarget(event.target) ||
+      isEditableTarget(document.activeElement)
+    ) {
+      return;
+    }
+    const target = tabForNumberKey(event.key, visiblePages);
+    if (!target) return;
+    event.preventDefault();
+    selectPage(target);
+  });
+  useEffect(() => {
+    if (!expanded && !alertKind) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (alertKind === "timer") resetTimer();
-      else if (alertKind === "mail") dismissHighlight();
-      else if (alertKind === "water") setWaterReminder(false);
-      else if (alertKind === "sedentary") setSedentaryReminder(false);
+      if (event.key === "Escape" && !event.repeat) onEscape();
+      else if (expanded) onNumberShortcut(event);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [
-    alertKind,
-    dismissHighlight,
-    resetTimer,
-    setWaterReminder,
-    setSedentaryReminder,
-  ]);
+  }, [expanded, alertKind]);
 
   const waterPercentToday = waterPercent(todayWater, water.goalMl);
   const waterCupsToday = waterCups(todayWater, water.cupMl);
@@ -634,23 +932,34 @@ export function IslandWindow() {
   // Only the capsule grows with the size setting; type stays the same.
   // Only real playback earns the music widget; the settings preview supplies
   // its own sample tracks when no data is passed.
-  const idleMusic = media?.playing
-    ? {
-        title: media.title,
-        artist: media.artist || t("未知艺术家"),
-        artwork: artwork?.key === mediaKey ? artwork.src : null,
-      }
-    : null;
+  const musicTitle = media?.playing ? media.title : null;
+  const musicArtist = media?.artist || t("未知艺术家");
+  const musicArtwork = mediaState.mediaArtwork;
+  const idleMusic = useMemo(
+    () =>
+      musicTitle
+        ? { title: musicTitle, artist: musicArtist, artwork: musicArtwork }
+        : null,
+    [musicTitle, musicArtist, musicArtwork],
+  );
   const connectedBluetooth =
     devices?.bluetooth?.find((device) => device.battery !== null) ?? null;
   const islandCountdown =
     countdowns.items.find((item) => item.id === countdowns.islandId) ?? null;
+  const dateCountdowns = useMemo(
+    () => countdowns.items.filter((item) => item.kind === "date"),
+    [countdowns.items],
+  );
   const idleCountdown = idleCountdownView(
     islandCountdown,
     timerMode,
     countdownId,
     timer,
     now,
+  );
+  const perfSummary = useMemo(
+    () => (system ? perfWidgetSummary(system) : null),
+    [system],
   );
   const idleData: IdleData = {
     quota:
@@ -677,6 +986,7 @@ export function IslandWindow() {
     waterTimer: waterTimerState(),
     countdown: idleCountdown,
     sedentary: sedentaryWidget,
+    perf: perfSummary,
     pomodoroCycle: {
       done: Math.min(pomodoroProgress.cycle, pomodoro.longBreakEvery),
       total: pomodoro.longBreakEvery,
@@ -708,23 +1018,28 @@ export function IslandWindow() {
   // Change-tier idle widgets speak briefly after their value moves. Volume
   // keys follow every adjustment; battery speaks on plug/unplug and when the
   // charge crosses into the low state, ignoring slow discharge creep.
-  const idleChangeKeys: IdleChangeKeys = {
-    volume:
-      system?.volume != null
-        ? `${system.volume}-${system.muted ? 1 : 0}`
+  const streakKey = String(focusDays);
+  const idleChangeKeys = useMemo<IdleChangeKeys>(
+    () => ({
+      volume:
+        system?.volume != null
+          ? `${system.volume}-${system.muted ? 1 : 0}`
+          : null,
+      battery:
+        system?.battery != null
+          ? `${system.charging ? 1 : 0}-${system.battery <= 20 ? 1 : 0}`
+          : null,
+      bluetooth: devices?.bluetooth
+        ? JSON.stringify(
+            devices.bluetooth.map((device) => [device.id, device.battery]),
+          )
         : null,
-    battery:
-      system?.battery != null
-        ? `${system.charging ? 1 : 0}-${system.battery <= 20 ? 1 : 0}`
-        : null,
-    bluetooth: devices?.bluetooth
-      ? JSON.stringify(
-          devices.bluetooth.map((device) => [device.id, device.battery]),
-        )
-      : null,
-    focus: `${todayFocusMinutes}`,
-    streak: `${focusDays}`,
-  };
+      focus: `${todayFocusMinutes}`,
+      streak: streakKey,
+      perf: perfSummary ? (perfSummary.highLoad ? "high" : "normal") : null,
+    }),
+    [system, devices, todayFocusMinutes, streakKey, perfSummary],
+  );
   const idleChangeShownAt = useIdleChanges(idleChangeKeys);
   // The media capsule has one spare slot: cycle it at random between the
   // pomodoro cycle, today's water and the pinned quota ring.
@@ -746,7 +1061,7 @@ export function IslandWindow() {
         ? "#79d6a3"
         : "#7fb8f2";
   useEffect(() => {
-    if (display !== "media") return;
+    if (appHidden || display !== "media") return;
     const pool = mediaBadgeKey.split(",") as MediaBadge[];
     const timer = window.setInterval(() => {
       setMediaBadge((current) => {
@@ -755,7 +1070,7 @@ export function IslandWindow() {
       });
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [display, mediaBadgeKey]);
+  }, [display, mediaBadgeKey, appHidden]);
   // Idle capsules shrink to their measured content; a numeric width lets the
   // panel animate smoothly into the expanded layout. Resolution scaling is
   // applied natively (webview zoom), so these widths stay in base CSS pixels.
@@ -766,6 +1081,29 @@ export function IslandWindow() {
   const messageIndicatorWidth = showMessageAttention
     ? 30 * messageAttentionSources.length
     : 0;
+  const showMicIndicator =
+    !expanded &&
+    Boolean(system?.micActive || system?.micMuted) &&
+    (display === "idle" || display === "media" || display === "timer");
+  const micIndicatorWidth = showMicIndicator ? 24 : 0;
+  const showDndBadge =
+    !expanded &&
+    effectiveDnd &&
+    (display === "idle" || display === "media" || display === "timer");
+  const dndBadgeWidth = showDndBadge ? 18 : 0;
+  const rightIndicatorWidth = messageIndicatorWidth + micIndicatorWidth;
+  const capsuleReservedWidth = rightIndicatorWidth + dndBadgeWidth;
+  const timerRatio = timerProgress(timer, lastDuration, now);
+  const edgeProgress = capsuleProgressInfo({
+    expanded,
+    timerStatus: timer.status,
+    timerMode,
+    timerRatio,
+    mediaPlaying: Boolean(media?.playing),
+    mediaPosition,
+    mediaDuration: media?.durationSeconds ?? null,
+    mediaAmbient: mediaState.mediaAmbient,
+  });
   const roomyReminder =
     display === "water" ||
     display === "waterLogged" ||
@@ -783,15 +1121,12 @@ export function IslandWindow() {
       : display === "idle"
         ? idleWidth === null
           ? "fit-content"
-          : Math.min(
-              IDLE_PANEL_MAX_WIDTH,
-              idleWidth + 2 + messageIndicatorWidth,
-            )
+          : Math.min(IDLE_PANEL_MAX_WIDTH, idleWidth + 2 + capsuleReservedWidth)
         : display === "media" && mediaWidth !== null
-          ? Math.min(356, mediaWidth + 2 + messageIndicatorWidth)
+          ? Math.min(356, mediaWidth + 2 + capsuleReservedWidth)
           : largeDisplay
-            ? 240 + messageIndicatorWidth
-            : 232 + messageIndicatorWidth;
+            ? 240 + capsuleReservedWidth
+            : 232 + capsuleReservedWidth;
   // The banner lane adds 34px; the layout cap keeps the tallest panel inside
   // the 320px island viewport instead of clipping the pager.
   const deviceHasHint =
@@ -806,7 +1141,10 @@ export function IslandWindow() {
     display === "notice" &&
     !!displayNotice &&
     (displayNotice.kind !== "notification" ||
-      activeTab !== (displayNotice.source === "wechat" ? "wechat" : "notice"));
+      effectiveTab !==
+        (displayNotice.source === "wechat" || displayNotice.source === "qq"
+          ? "messages"
+          : "notice"));
   function toggleIslandLyrics() {
     const next = !appearance.islandLyrics;
     setAppearance((current) => ({ ...current, islandLyrics: next }));
@@ -846,14 +1184,15 @@ export function IslandWindow() {
       data-glass={appearance.islandMaterial === "glass" ? "on" : undefined}
       data-peek={peekEnabled && !expanded ? "on" : undefined}
       data-app-hidden={appHidden || undefined}
-      data-page={expanded ? activeTab : undefined}
+      data-page={expanded ? effectiveTab : undefined}
+      data-dnd={effectiveDnd ? "on" : undefined}
     >
       <ReminderBeam
         enabled={!!alertKind && appearance.reminderStyle === "beam"}
       >
         <div
           ref={panel}
-          className={`island-panel ${display === "notice" ? "is-notice" : ""} ${panelHasBanner ? "has-banner" : ""} ${showMessageAttention ? "has-message-attention" : ""} ${display === "water" ? `is-water-reminder tone-${waterToneValue}` : ""} ${display === "sedentary" ? "is-sedentary-reminder" : ""}`}
+          className={`island-panel ${display === "notice" ? "is-notice" : ""} ${panelHasBanner ? "has-banner" : ""} ${rightIndicatorWidth > 0 ? "has-message-attention" : ""} ${showDndBadge ? "has-dnd-badge" : ""} ${expanded && effectiveTab === "music" && mediaState.mediaAmbient ? "has-media-ambient" : ""} ${display === "water" ? `is-water-reminder tone-${waterToneValue}` : ""} ${display === "sedentary" ? "is-sedentary-reminder" : ""}`}
           data-alert={alertKind ?? undefined}
           data-roomy-reminder={!expanded && roomyReminder ? "true" : undefined}
           data-notice-source={displayNotice?.source}
@@ -861,21 +1200,34 @@ export function IslandWindow() {
           style={
             {
               width: panelWidth,
-              // Message marks float over the panel edge; the toggle gives
-              // each source its own 30px slot instead of a fixed lane.
-              ...(showMessageAttention
-                ? { "--attention-reserve": `${messageIndicatorWidth}px` }
+              // Right-edge accessories (mic privacy + message marks) share a reserved lane.
+              ...(rightIndicatorWidth > 0
+                ? { "--attention-reserve": `${rightIndicatorWidth}px` }
+                : {}),
+              ...(showDndBadge
+                ? { "--left-badge-reserve": `${dndBadgeWidth}px` }
                 : {}),
               // Water and per-source message flashes drive the alert colour
               // from data; everything else uses the stylesheet defaults.
               ...(alertKind === "water"
                 ? { "--alert-color": waterToneColor }
                 : {}),
-              ...(expanded && activeTab === "device"
+              ...(expanded && effectiveTab === "device"
                 ? { "--panel-h": `${devicePanelHeight}px` }
+                : {}),
+              ...(expanded &&
+              effectiveTab === "music" &&
+              mediaState.mediaAmbient
+                ? { "--media-ambient": mediaState.mediaAmbient }
                 : {}),
             } as CSSProperties
           }
+          onWheel={handleCapsuleWheel}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            cancelHoverExpand();
+            setContextMenu({ x: event.clientX, y: event.clientY });
+          }}
           onMouseEnter={handlePanelEnter}
           onMouseLeave={handlePanelLeave}
           onPointerDownCapture={() => {
@@ -896,7 +1248,18 @@ export function IslandWindow() {
           {alertKind && appearance.reminderStyle !== "beam" && (
             <span className="island-alert-ring" aria-hidden="true" />
           )}
+          {showDndBadge && (
+            <span
+              className="island-dnd-badge"
+              role="img"
+              aria-label={t("勿扰模式已开启")}
+              title={t("勿扰模式已开启")}
+            >
+              <Moon size={11} aria-hidden="true" />
+            </span>
+          )}
           <button
+            ref={toggleRef}
             className="island-toggle"
             aria-expanded={expanded}
             aria-label={expanded ? t("收起灵动岛") : t("展开灵动岛")}
@@ -916,14 +1279,14 @@ export function IslandWindow() {
                 idleData={idleData}
                 changeShownAt={idleChangeShownAt}
                 mascotReaction={mascotReaction}
-                reservedWidth={messageIndicatorWidth}
+                reservedWidth={capsuleReservedWidth}
                 changeWindowMs={appearance.idleChangeDisplayMinutes * 60_000}
                 now={now}
                 isPomodoroMode={isPomodoroMode}
                 timerStatus={timer.status}
                 timerMode={timerMode}
                 timerModeLabel={timerModeLabel()}
-                timerProgress={timerProgress(timer, lastDuration, now)}
+                timerProgress={timerRatio}
                 remaining={remaining}
                 water={water}
                 waterToneValue={waterToneValue}
@@ -937,7 +1300,7 @@ export function IslandWindow() {
                 sedentarySitting={sedentarySitting}
                 sedentaryAdded={sedentaryAdded}
                 todaySedentaryBreaks={todaySedentaryBreaks}
-                capsuleMail={capsuleMail ?? null}
+                capsuleMail={visibleCapsuleMail}
                 mailKey={mailKey}
                 media={media}
                 mediaKey={mediaKey}
@@ -950,11 +1313,55 @@ export function IslandWindow() {
               />
             )}
           </button>
+          {showMicIndicator && (
+            <button
+              type="button"
+              className={`island-mic-indicator ${system?.micMuted ? "is-muted" : "is-live"}`}
+              style={{ right: `calc(6px + ${messageIndicatorWidth}px)` }}
+              aria-label={
+                system?.micMuted ? t("取消麦克风静音") : t("静音麦克风")
+              }
+              title={system?.micMuted ? t("麦克风已静音") : t("麦克风正在使用")}
+              onMouseEnter={cancelHoverExpand}
+              onMouseLeave={(event) => {
+                if (
+                  event.relatedTarget instanceof Node &&
+                  event.currentTarget.parentElement?.contains(
+                    event.relatedTarget,
+                  )
+                ) {
+                  handlePanelEnter();
+                }
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                void toggleMicMute();
+              }}
+            >
+              {system?.micMuted ? (
+                <MicOff size={12} aria-hidden="true" />
+              ) : (
+                <span className="island-mic-dot" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          {edgeProgress && (
+            <span
+              className="capsule-edge-progress"
+              aria-hidden="true"
+              style={{ "--edge-color": edgeProgress.color } as CSSProperties}
+            >
+              <span
+                className="capsule-edge-progress-fill"
+                style={{ transform: `scaleX(${edgeProgress.ratio})` }}
+              />
+            </span>
+          )}
           {showMessageAttention &&
             messageAttentionSources.map((source, markIndex) => {
               const attention = messageAttention[source];
               if (!attention) return null;
-              const label = MESSAGE_SOURCE_LABELS[source];
+              const label = messageLabel(source, attention.preview);
               return (
                 <button
                   key={source}
@@ -963,16 +1370,8 @@ export function IslandWindow() {
                   // Marks flow leftwards from the capsule's right edge; the
                   // base style pins the first one at right: 4px.
                   style={{ right: `calc(4px + ${markIndex * 30}px)` }}
-                  aria-label={t(
-                    attention.preview
-                      ? `${label}演示提醒，点击查看`
-                      : `${label}有新提醒，点击查看`,
-                  )}
-                  title={t(
-                    attention.preview
-                      ? `${label}演示提醒，点击查看`
-                      : `${label}有新提醒，点击查看`,
-                  )}
+                  aria-label={label}
+                  title={label}
                   onMouseEnter={cancelHoverExpand}
                   onMouseLeave={(event) => {
                     if (
@@ -1045,19 +1444,22 @@ export function IslandWindow() {
               />
             </button>
           )}
-          {!expanded && display === "mail" && capsuleMail?.code && (
-            <button
-              className={`island-copy has-label ${capsuleCopied ? "is-copied" : ""}`}
-              aria-label={capsuleCopied ? t("已复制") : t("复制验证码")}
-              title={capsuleCopied ? t("已复制") : t("复制验证码")}
-              onClick={() =>
-                void copyCode(capsuleMail.code!, capsuleMail.expiresAt)
-              }
-            >
-              {capsuleCopied ? <Check size={12} /> : <Copy size={12} />}
-              <span>{capsuleCopied ? t("已复制") : t("复制")}</span>
-            </button>
-          )}
+          {!expanded &&
+            display === "mail" &&
+            !effectiveDnd &&
+            capsuleMail?.code && (
+              <button
+                className={`island-copy has-label ${capsuleCopied ? "is-copied" : ""}`}
+                aria-label={capsuleCopied ? t("已复制") : t("复制验证码")}
+                title={capsuleCopied ? t("已复制") : t("复制验证码")}
+                onClick={() =>
+                  void copyCode(capsuleMail.code!, capsuleMail.expiresAt)
+                }
+              >
+                {capsuleCopied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{capsuleCopied ? t("已复制") : t("复制")}</span>
+              </button>
+            )}
           {!expanded && display === "mail" && capsuleMail && (
             <span
               key={`ring-${mailKey}`}
@@ -1097,6 +1499,8 @@ export function IslandWindow() {
               </div>
             ))}
           <div
+            ref={detailsRef}
+            tabIndex={-1}
             className="island-details"
             aria-hidden={!expanded}
             inert={!expanded}
@@ -1109,10 +1513,10 @@ export function IslandWindow() {
               onPointerUp={endDrag}
               onPointerCancel={endDrag}
             >
-              <span className={`island-page-title is-${activeTab}`}>
+              <span className={`island-page-title is-${effectiveTab}`}>
                 {t(
-                  ISLAND_PAGES.find((page) => page.id === activeTab)?.label ??
-                    "计时器",
+                  ISLAND_PAGES.find((page) => page.id === effectiveTab)
+                    ?.label ?? "计时器",
                 )}
               </span>
               <span className="island-head-clock">
@@ -1130,7 +1534,7 @@ export function IslandWindow() {
                 })}
               </span>
               <div className="island-actions">
-                {activeTab === "music" && (
+                {effectiveTab === "music" && (
                   <button
                     type="button"
                     role="switch"
@@ -1145,40 +1549,40 @@ export function IslandWindow() {
                     onClick={toggleIslandLyrics}
                   >
                     {appearance.islandLyrics ? (
-                      <Captions size={15} aria-hidden="true" />
+                      <Captions size={14} aria-hidden="true" />
                     ) : (
-                      <CaptionsOff size={15} aria-hidden="true" />
+                      <CaptionsOff size={14} aria-hidden="true" />
                     )}
                   </button>
                 )}
-                {activeTab === "ai" && (
+                {effectiveTab === "ai" && (
                   <button
                     aria-label={t("刷新额度")}
                     title={t("刷新额度")}
                     onClick={() => void ai.reload()}
                   >
-                    <RefreshCw size={15} aria-hidden="true" />
+                    <RefreshCw size={14} aria-hidden="true" />
                   </button>
                 )}
-                {activeTab === "device" && (
+                {effectiveTab === "device" && (
                   <button
                     aria-label={t("刷新设备")}
                     title={t("刷新设备")}
                     onClick={() => void deviceState.refresh()}
                   >
-                    <RefreshCw size={15} aria-hidden="true" />
+                    <RefreshCw size={14} aria-hidden="true" />
                   </button>
                 )}
-                {activeTab === "notice" && notifications.length > 0 && (
+                {effectiveTab === "notice" && notifications.length > 0 && (
                   <button
                     aria-label={t("清空通知")}
                     title={t("清空通知")}
                     onClick={clearNotifications}
                   >
-                    <Trash2 size={15} aria-hidden="true" />
+                    <Trash2 size={14} aria-hidden="true" />
                   </button>
                 )}
-                {activeTab === "messages" &&
+                {effectiveTab === "messages" &&
                   (messages.wechat.length > 0 || messages.qq.length > 0) && (
                     <button
                       aria-label={t("清空消息")}
@@ -1188,39 +1592,77 @@ export function IslandWindow() {
                         clearMessages("qq");
                       }}
                     >
-                      <Trash2 size={15} aria-hidden="true" />
+                      <Trash2 size={14} aria-hidden="true" />
                     </button>
                   )}
-                {/* Without auto-collapse or hover mode this is the only way out
-                  of the expanded panel, so it stays for that case. */}
-                {appearance.expandTrigger !== "hover" &&
-                  appearance.autoCollapseSeconds === 0 && (
-                    <button
-                      aria-label={t("收起灵动岛")}
-                      title={t("收起灵动岛")}
-                      onClick={() => void toggleExpanded()}
-                    >
-                      <ChevronUp size={15} aria-hidden="true" />
-                    </button>
+                <button
+                  type="button"
+                  aria-pressed={effectiveDnd}
+                  aria-label={
+                    effectiveDnd ? t("关闭勿扰模式") : t("开启勿扰模式")
+                  }
+                  title={effectiveDnd ? t("关闭勿扰模式") : t("开启勿扰模式")}
+                  className={effectiveDnd ? "is-on is-dnd" : ""}
+                  onClick={() => toggleDnd()}
+                >
+                  <Moon size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={effectivePinned}
+                  aria-label={
+                    effectivePinned ? t("取消固定面板") : t("固定面板")
+                  }
+                  title={effectivePinned ? t("取消固定面板") : t("固定面板")}
+                  className={effectivePinned ? "is-on is-pinned" : ""}
+                  onClick={() => setPinned((current) => !current)}
+                >
+                  {effectivePinned ? (
+                    <PinOff size={14} aria-hidden="true" />
+                  ) : (
+                    <Pin size={14} aria-hidden="true" />
                   )}
+                </button>
+                {/* Without auto-collapse or hover mode, or while pinned, offer a direct collapse button. */}
+                {(effectivePinned ||
+                  (appearance.expandTrigger !== "hover" &&
+                    appearance.autoCollapseSeconds === 0)) && (
+                  <button
+                    aria-label={t("收起灵动岛")}
+                    title={t("收起灵动岛")}
+                    onClick={() => {
+                      setPinned(false);
+                      void toggleExpanded();
+                    }}
+                  >
+                    <ChevronUp size={14} aria-hidden="true" />
+                  </button>
+                )}
                 <button
                   aria-label={t("打开设置")}
                   title={t("打开设置")}
                   onClick={() => void run("open_settings")}
                 >
-                  <Settings2 size={15} aria-hidden="true" />
+                  <Settings2 size={14} aria-hidden="true" />
                 </button>
                 <button
                   aria-label={t("退出应用")}
                   title={t("退出应用")}
                   onClick={() => void run("quit_app")}
                 >
-                  <Power size={15} aria-hidden="true" />
+                  <Power size={14} aria-hidden="true" />
                 </button>
               </div>
             </div>
-            <div className="island-page" key={activeTab}>
-              {activeTab === "water" ? (
+            <div
+              className="island-page"
+              key={effectiveTab}
+              data-direction={effectivePageDirection}
+              role="tabpanel"
+              id="island-tabpanel"
+              aria-labelledby={`island-tab-${effectiveTab}`}
+            >
+              {effectiveTab === "water" ? (
                 <WaterPage
                   water={water}
                   waterPercentToday={waterPercentToday}
@@ -1246,7 +1688,7 @@ export function IslandWindow() {
                       : undefined
                   }
                 />
-              ) : activeTab === "sedentary" ? (
+              ) : effectiveTab === "sedentary" ? (
                 <SedentaryPage
                   sedentary={sedentary}
                   sittingMin={sedentarySitting}
@@ -1266,7 +1708,7 @@ export function IslandWindow() {
                   standError={sedentaryError}
                   setStandError={setSedentaryError}
                 />
-              ) : activeTab === "ai" ? (
+              ) : effectiveTab === "ai" ? (
                 <QuotaPage
                   accounts={ai.accounts}
                   selectedAi={selectedAi}
@@ -1276,7 +1718,7 @@ export function IslandWindow() {
                   setSelectedAiId={setSelectedAiId}
                   language={appearance.language}
                 />
-              ) : activeTab === "mail" ? (
+              ) : effectiveTab === "mail" ? (
                 <MailPage
                   selectedMail={selectedMail}
                   recentMail={recentMail}
@@ -1286,11 +1728,11 @@ export function IslandWindow() {
                   setCopyStatus={setCopyStatus}
                   copyCode={copyCode}
                 />
-              ) : activeTab === "music" ? (
+              ) : effectiveTab === "music" ? (
                 <MusicPage mediaState={mediaState} />
-              ) : activeTab === "device" ? (
+              ) : effectiveTab === "device" ? (
                 <DevicePage deviceState={deviceState} />
-              ) : activeTab === "messages" ? (
+              ) : effectiveTab === "messages" ? (
                 <MessagesPage
                   messages={messages}
                   sources={{
@@ -1298,23 +1740,27 @@ export function IslandWindow() {
                       enabled:
                         appearance.notificationSources.wechat.enabled ||
                         appearance.forwardNotifications,
-                      showText: appearance.notificationSources.wechat.showText,
+                      showText:
+                        appearance.notificationSources.wechat.showText &&
+                        !effectiveDnd,
                     },
                     qq: {
                       enabled:
                         appearance.notificationSources.qq.enabled ||
                         appearance.forwardNotifications,
-                      showText: appearance.notificationSources.qq.showText,
+                      showText:
+                        appearance.notificationSources.qq.showText &&
+                        !effectiveDnd,
                     },
                   }}
                   language={appearance.language}
                   onOpenApp={openChatApp}
                 />
-              ) : activeTab === "notice" ? (
+              ) : effectiveTab === "notice" ? (
                 <NoticePage
                   notifications={notifications}
                   forwardingEnabled={appearance.forwardNotifications}
-                  showText={appearance.noticeShowText}
+                  showText={appearance.noticeShowText && !effectiveDnd}
                   language={appearance.language}
                 />
               ) : (
@@ -1337,6 +1783,19 @@ export function IslandWindow() {
                   setCountdownOpen={setCountdownOpen}
                   presetMilliseconds={presetMilliseconds()}
                   durationCountdowns={durationCountdowns}
+                  dateCountdowns={dateCountdowns}
+                  now={now}
+                  language={appearance.language}
+                  whiteNoise={appearance.whiteNoise}
+                  whiteNoiseActive={whiteNoiseRunning}
+                  whiteNoiseMuted={whiteNoiseMuted}
+                  onToggleWhiteNoise={() =>
+                    setWhiteNoiseMutedFor((current) =>
+                      current === appearance.whiteNoise
+                        ? null
+                        : appearance.whiteNoise,
+                    )
+                  }
                   startCountdown={startCountdown}
                   startManualTimer={startManualTimer}
                   startTimer={startTimer}
@@ -1356,53 +1815,98 @@ export function IslandWindow() {
                 role="tablist"
                 aria-label={t("灵动岛页面")}
               >
-                {ISLAND_PAGES.map((page) => (
-                  <button
-                    key={page.id}
-                    role="tab"
-                    aria-selected={activeTab === page.id}
-                    aria-label={
-                      page.id === "messages" && latestMessageSource
-                        ? `${MESSAGE_SOURCE_LABELS[latestMessageSource]}有新提醒，点击查看`
-                        : t(page.label)
-                    }
-                    title={
-                      page.id === "messages" && latestMessageSource
-                        ? `${MESSAGE_SOURCE_LABELS[latestMessageSource]}有新提醒，点击查看`
-                        : t(page.label)
-                    }
-                    className={`pager-tab is-${page.id} ${activeTab === page.id ? "active" : ""}`}
-                    onClick={() => selectPage(page.id)}
-                  >
-                    <IslandPageIcon page={page.id} />
-                    {page.id === "messages" && latestMessageSource && (
-                      <span className="pager-wechat-dot" aria-hidden="true" />
-                    )}
-                  </button>
-                ))}
+                {visiblePages.map((pageId, index) => {
+                  const page = ISLAND_PAGES.find((item) => item.id === pageId);
+                  if (!page) return null;
+                  return (
+                    <button
+                      key={page.id}
+                      role="tab"
+                      id={`island-tab-${page.id}`}
+                      aria-controls="island-tabpanel"
+                      tabIndex={effectiveTab === page.id ? 0 : -1}
+                      onKeyDown={(event) => handleTabKey(event, index)}
+                      aria-selected={effectiveTab === page.id}
+                      aria-label={
+                        page.id === "messages" && latestMessageSource
+                          ? messageLabel(
+                              latestMessageSource,
+                              messageAttention[latestMessageSource]?.preview,
+                            )
+                          : t(page.label)
+                      }
+                      title={
+                        page.id === "messages" && latestMessageSource
+                          ? messageLabel(
+                              latestMessageSource,
+                              messageAttention[latestMessageSource]?.preview,
+                            )
+                          : t(page.label)
+                      }
+                      className={`pager-tab is-${page.id} ${effectiveTab === page.id ? "active" : ""}`}
+                      onClick={() => selectPage(page.id)}
+                    >
+                      <IslandPageIcon page={page.id} />
+                      {page.id === "messages" && latestMessageSource && (
+                        <span className="pager-wechat-dot" aria-hidden="true" />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
-            {/* Edge steppers keep a fixed vertical slot, so they never move
-              between pages; the wheel offers the same switching. */}
-            <button
-              className="pager-arrow is-left"
-              aria-label={t("上一页")}
-              title={t("上一页")}
-              onClick={() => cyclePage(-1)}
-            >
-              <ChevronLeft size={14} aria-hidden="true" />
-            </button>
-            <button
-              className="pager-arrow is-right"
-              aria-label={t("下一页")}
-              title={t("下一页")}
-              onClick={() => cyclePage(1)}
-            >
-              <ChevronRight size={14} aria-hidden="true" />
-            </button>
+            {visiblePages.length > 1 && (
+              <>
+                {/* Edge steppers keep a fixed vertical slot, so they never move
+                  between pages; the wheel offers the same switching. */}
+                <button
+                  className="pager-arrow is-left"
+                  aria-label={t("上一页")}
+                  title={t("上一页")}
+                  onClick={() => cyclePage(-1)}
+                >
+                  <ChevronLeft size={14} aria-hidden="true" />
+                </button>
+                <button
+                  className="pager-arrow is-right"
+                  aria-label={t("下一页")}
+                  title={t("下一页")}
+                  onClick={() => cyclePage(1)}
+                >
+                  <ChevronRight size={14} aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       </ReminderBeam>
+      <IslandContextMenu
+        menu={contextMenu}
+        menuRef={contextMenuRef}
+        taskbarMode={taskbarActive}
+        expanded={expanded}
+        timerStatus={timer.status}
+        micMuted={Boolean(system?.micMuted)}
+        dndEnabled={effectiveDnd}
+        onClose={() => setContextMenu(null)}
+        onToggleExpand={() => {
+          setPinned(false);
+          void toggleExpanded();
+        }}
+        onDrinkWater={() => void drinkWater(water.cupMl)}
+        onToggleFocus={() => {
+          if (timer.status === "idle") {
+            beginFocus(pomodoro.focusMinutes * 60_000);
+          } else if (timer.status === "finished") {
+            resetTimer();
+          } else {
+            pauseOrResumeTimer();
+          }
+        }}
+        onToggleMicMute={() => void toggleMicMute()}
+        onToggleDnd={() => toggleDnd()}
+        onOpenSettings={() => void run("open_settings")}
+      />
       {error && (
         <span role="alert" className="island-error">
           {error}

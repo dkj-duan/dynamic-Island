@@ -112,7 +112,7 @@ export function MediaWave({
         <i
           key={index}
           style={{
-            height: `${32 + ((index * 37 + 19) % 65)}%`,
+            ...(compact ? {} : { height: `${32 + ((index * 37 + 19) % 65)}%` }),
             animationDuration: `${0.8 + ((index * 29 + 13) % 85) / 100}s`,
             animationDelay: `${-((index * 47 + 11) % 130) / 100}s`,
           }}

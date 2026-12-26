@@ -22,9 +22,15 @@ export type IdleData = {
   volume?: { percent: number; muted: boolean } | null;
   bluetooth?: { name: string; battery: number } | null;
   waterTimer?: IdleWaterTimer | null;
-  countdown?: { label: string; remainingMs: number; reached: boolean } | null;
+  countdown?: {
+    label: string;
+    remainingMs: number;
+    reached: boolean;
+    daysLeft?: number;
+  } | null;
   pomodoroCycle?: { done: number; total: number } | null;
   sedentary?: { minutes: number; over: boolean; reached: boolean } | null;
+  perf?: { text: string; highLoad: boolean } | null;
 };
 
 /**
@@ -52,6 +58,7 @@ export const IDLE_WIDGET_MODES: Record<IdleWidgetId, IdleWidgetMode> = {
   bluetooth: "change",
   focus: "change",
   streak: "change",
+  perf: "change",
 };
 
 /** When each change-tier widget last said something new; null = not yet. */
@@ -81,6 +88,7 @@ function hasIdleWidgetData(
   if (id === "waterTimer") return !!data.waterTimer;
   if (id === "countdown") return !!data.countdown;
   if (id === "sedentary") return !!data.sedentary;
+  if (id === "perf") return !!data.perf;
   if (appearance.pomodoroView === "focus") {
     return data.focusMinutes != null;
   }

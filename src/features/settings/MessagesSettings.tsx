@@ -1,4 +1,9 @@
-import { Button, Segmented, Switch } from "antd";
+import { Button, Card, Segmented, Switch, Typography } from "antd";
+import {
+  QqOutlined,
+  WechatOutlined,
+  PlayCircleOutlined,
+} from "@ant-design/icons";
 import { useState } from "react";
 import { emitTo } from "@tauri-apps/api/event";
 import { isTauri } from "@tauri-apps/api/core";
@@ -6,7 +11,7 @@ import type {
   AppearanceSettings,
   NotificationSourceId,
 } from "../../domain/settings";
-import { Section, SettingRow } from "./ui/Section";
+import { SettingRow } from "./ui/Section";
 import { t } from "../../services/i18n";
 
 type SourceMeta = {
@@ -46,7 +51,9 @@ export function MessagesSettings({
   onAppearanceChange: (value: AppearanceSettings) => void;
   canEdit: boolean;
 }) {
-  const [previewStatus, setPreviewStatus] = useState("");
+  const [previewStatus, setPreviewStatus] = useState<
+    Record<NotificationSourceId, string>
+  >({ wechat: "", qq: "" });
   async function previewSource(source: NotificationSourceId) {
     const meta = SOURCE_META.find((entry) => entry.id === source);
     if (!meta) return;
@@ -57,24 +64,41 @@ export function MessagesSettings({
         value: t(meta.demoValue),
         source,
       });
-      setPreviewStatus(t("示例通知已发送到灵动岛。"));
+      setPreviewStatus((current) => ({
+        ...current,
+        [source]: "示例通知已发送到灵动岛。",
+      }));
     } catch {
-      setPreviewStatus(t("演示发送失败，请确认灵动岛正在运行。"));
+      setPreviewStatus((current) => ({
+        ...current,
+        [source]: "演示发送失败，请确认灵动岛正在运行。",
+      }));
     }
   }
   return (
-    <div className="antd-stack">
+    <div className="antd-stack settings-detail messages-page">
       {SOURCE_META.map((meta) => {
         const source = appearance.notificationSources[meta.id];
         const active = source.enabled || appearance.forwardNotifications;
         return (
-          <Section
+          <Card
             key={meta.id}
-            title={t(meta.label)}
-            description={t(meta.description)}
+            className={`message-card is-${meta.id}`}
+            title={
+              <span className="message-heading">
+                <span className="detail-icon">
+                  {meta.id === "wechat" ? <WechatOutlined /> : <QqOutlined />}
+                </span>
+                {t(meta.label)}
+              </span>
+            }
           >
+            <Typography.Paragraph className="section-desc" type="secondary">
+              {t(meta.description)}
+            </Typography.Paragraph>
             <SettingRow title={t("消息上岛")}>
               <Switch
+                aria-label={t("消息上岛")}
                 checked={source.enabled}
                 disabled={!canEdit}
                 onChange={(checked) =>
@@ -90,6 +114,8 @@ export function MessagesSettings({
             </SettingRow>
             <SettingRow title={t("收到消息时")}>
               <Segmented
+                block
+                aria-label={t("收到消息时")}
                 value={source.expand ? "expand" : "capsule"}
                 disabled={!canEdit || !source.showText || !active}
                 onChange={(value) =>
@@ -109,6 +135,7 @@ export function MessagesSettings({
             </SettingRow>
             <SettingRow title={t("显示消息内容")}>
               <Switch
+                aria-label={t("显示消息内容")}
                 checked={source.showText}
                 disabled={!canEdit || !active}
                 onChange={(checked) =>
@@ -124,6 +151,8 @@ export function MessagesSettings({
             </SettingRow>
             <SettingRow title={t("消息显示时长")}>
               <Segmented
+                block
+                aria-label={t("消息显示时长")}
                 value={source.seconds}
                 disabled={!canEdit || !source.showText || !active}
                 onChange={(value) =>
@@ -145,16 +174,19 @@ export function MessagesSettings({
             </SettingRow>
             <SettingRow
               title={t("消息演示")}
-              description={previewStatus || t("使用示例内容预览消息提醒。")}
+              description={
+                t(previewStatus[meta.id]) || t("使用示例内容预览消息提醒。")
+              }
             >
               <Button
+                icon={<PlayCircleOutlined />}
                 disabled={!isTauri()}
                 onClick={() => void previewSource(meta.id)}
               >
                 {t("演示")}
               </Button>
             </SettingRow>
-          </Section>
+          </Card>
         );
       })}
     </div>

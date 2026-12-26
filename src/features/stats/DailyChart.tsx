@@ -10,13 +10,13 @@ type Props = {
 };
 
 export function DailyChart({ values, goal = 0, color, format, label }: Props) {
-  const max = Math.max(goal, ...values.map((entry) => entry.value), 1);
+  const max = Math.max(goal, ...values.map((entry) => entry.value), 1) * 1.08;
   const goalPercent = goal > 0 ? Math.min(100, (goal / max) * 100) : 0;
   return (
     <div
       className="daily-chart"
       role="img"
-      aria-label={label}
+      aria-label={`${label} · ${values.map(({ day, value }) => `${day} ${format(value)}`).join(", ")}`}
       style={{ "--chart-color": color } as CSSProperties}
     >
       <div className="daily-chart-plot">
@@ -46,7 +46,7 @@ export function DailyChart({ values, goal = 0, color, format, label }: Props) {
                 key={entry.day}
                 className={`daily-chart-col ${isToday ? "is-today" : ""} ${entry.value === 0 ? "is-empty" : ""}`}
                 style={{ "--bar-height": `${height}%` } as CSSProperties}
-                title={`${entry.day} · ${format(entry.value)}`}
+                data-tip={`${entry.day} · ${format(entry.value)}`}
               >
                 <span className="daily-chart-bar" />
               </div>
@@ -58,10 +58,18 @@ export function DailyChart({ values, goal = 0, color, format, label }: Props) {
         {values.map((entry, index) => {
           const distance = values.length - 1 - index;
           const show = distance === 0 || distance % 7 === 0;
+          if (!show) return null;
           const [, month, day] = entry.day.split("-");
           return (
-            <span key={entry.day}>
-              {show ? `${Number(month)}/${Number(day)}` : ""}
+            <span
+              key={entry.day}
+              style={
+                distance
+                  ? { left: `${((index + 0.5) / values.length) * 100}%` }
+                  : undefined
+              }
+            >
+              {`${Number(month)}/${Number(day)}`}
             </span>
           );
         })}

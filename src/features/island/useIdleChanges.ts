@@ -19,9 +19,9 @@ export function useIdleChanges(keys: IdleChangeKeys): IdleChangeShownAt {
   // Timestamps waiting for the deferred publish; merging before the flush
   // keeps overlapping changes from dropping each other.
   const pendingRef = useRef<IdleChangeShownAt>({});
-  const keysBatch = JSON.stringify(keys);
+  const timeout = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timeout.current), []);
   useEffect(() => {
-    const keys = JSON.parse(keysBatch) as IdleChangeKeys;
     const changed: IdleChangeShownAt = {};
     for (const id of Object.keys(keys) as IdleWidgetId[]) {
       const key = keys[id];
@@ -33,18 +33,23 @@ export function useIdleChanges(keys: IdleChangeKeys): IdleChangeShownAt {
       }
       if (baselineRef.current[id] !== key) {
         baselineRef.current[id] = key;
+        // Performance only surfaces on high-load transitions; cooling back to
+        // normal resets the baseline silently so the next spike surfaces too.
+        if (id === "perf" && key === "normal") continue;
         changed[id] = Date.now();
       }
     }
     if (Object.keys(changed).length === 0) return;
     pendingRef.current = { ...pendingRef.current, ...changed };
     // Publish outside the effect body; the merge keeps every timestamp.
-    window.setTimeout(() => {
+    if (timeout.current !== undefined) return;
+    timeout.current = window.setTimeout(() => {
+      timeout.current = undefined;
       const flush = pendingRef.current;
       pendingRef.current = {};
       if (Object.keys(flush).length === 0) return;
       setShownAt((current) => ({ ...current, ...flush }));
     }, 0);
-  }, [keysBatch]);
+  }, [keys]);
   return shownAt;
 }

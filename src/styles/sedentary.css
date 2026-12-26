@@ -81,93 +81,20 @@
   height: 56px;
 }
 
-/* On the light settings card the track needs a darker tint. */
-.settings-sedentary-hero .stand-ring {
-  --stand-track: rgb(0 0 0 / 0.08);
+.sedentary-page {
+  --health-color: #33b580;
 }
 
-/* —— Settings hero card, mirroring the water hero grid —— */
-.settings-sedentary-hero {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 22px;
-  padding: 18px 22px;
+.settings-sedentary-ring-wrap .stand-ring {
+  --stand-track: color-mix(in srgb, var(--settings-text) 11%, transparent);
+  width: clamp(86px, 14cqi, 108px);
+  height: auto;
+  aspect-ratio: 1;
 }
 
-.antd-plain-card .settings-sedentary-hero {
-  padding-right: 52px;
-}
-
-.settings-sedentary-ring-wrap {
-  display: grid;
-  place-items: center;
-}
-
-.settings-sedentary-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.settings-sedentary-value {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-}
-
-.settings-sedentary-value strong {
-  color: var(--settings-text-strong);
-  font-size: 40px;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums;
-}
-
-.settings-sedentary-value span {
-  color: var(--settings-muted);
-  font-size: 13px;
-}
-
-.settings-sedentary-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--settings-muted);
-  font-size: 12px;
-}
-
-.settings-sedentary-meta i {
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--settings-faint);
-}
-
-.settings-sedentary-actions {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
-}
-
-.settings-sedentary-actions > .ant-btn {
-  width: 128px;
-}
-
-@media (max-width: 860px) {
-  .settings-sedentary-hero {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .settings-sedentary-actions {
-    grid-column: 1 / -1;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-start;
+@media (prefers-reduced-motion: reduce) {
+  .stand-ring-settings .stand-ring-value {
+    transition: none;
   }
 }
 

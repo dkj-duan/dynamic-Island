@@ -1,5 +1,6 @@
-import { Hourglass } from "lucide-react";
-import { t } from "../../services/i18n";
+import { CalendarDays, Hourglass, Volume2, VolumeX } from "lucide-react";
+import { t, type Language } from "../../services/i18n";
+import type { WhiteNoiseKind } from "../../domain/settings";
 import {
   formatRemaining,
   parseDuration,
@@ -7,6 +8,8 @@ import {
   type TimerState,
 } from "../../domain/timer";
 import {
+  dateRemainingDays,
+  formatDateCountdown,
   formatDurationSeconds,
   type CountdownItem,
 } from "../../domain/countdown";
@@ -15,6 +18,7 @@ import {
   type PomodoroProgress,
   type PomodoroSettings,
 } from "../../domain/pomodoro";
+import { whiteNoiseLabelKey } from "./islandHelpers";
 import pomodoroClock from "../../assets/pomodoro-clock.png";
 
 type TimerPageProps = {
@@ -36,6 +40,13 @@ type TimerPageProps = {
   setCountdownOpen: (open: boolean) => void;
   presetMilliseconds: number;
   durationCountdowns: CountdownItem[];
+  dateCountdowns?: CountdownItem[];
+  now?: number;
+  language?: Language;
+  whiteNoise?: WhiteNoiseKind;
+  whiteNoiseActive?: boolean;
+  whiteNoiseMuted?: boolean;
+  onToggleWhiteNoise?: () => void;
   startCountdown: (item: CountdownItem) => void;
   startManualTimer: (durationMs: number) => void;
   startTimer: (durationMs: number, current: number) => void;
@@ -71,6 +82,13 @@ export function TimerPage({
   setCountdownOpen,
   presetMilliseconds,
   durationCountdowns,
+  dateCountdowns = [],
+  now,
+  language,
+  whiteNoise = "none",
+  whiteNoiseActive = false,
+  whiteNoiseMuted = false,
+  onToggleWhiteNoise,
   startCountdown,
   startManualTimer,
   startTimer,
@@ -84,21 +102,44 @@ export function TimerPage({
 }: TimerPageProps) {
   return countdownOpen ? (
     <div className="countdown-picker">
-      {durationCountdowns.slice(0, 3).map((item) => (
-        <button
-          key={item.id}
-          className="countdown-row"
-          onClick={() => startCountdown(item)}
-        >
-          <span>{item.label}</span>
-          <span className="countdown-row-value">
-            {formatDurationSeconds(item.durationSeconds ?? 0)}
-          </span>
-        </button>
-      ))}
-      {durationCountdowns.length === 0 && (
-        <span className="countdown-empty">{t("设置里还没有时长倒计时")}</span>
-      )}
+      <div className="countdown-list">
+        {durationCountdowns.map((item) => (
+          <button
+            key={item.id}
+            className="countdown-row"
+            onClick={() => startCountdown(item)}
+          >
+            <span className="countdown-row-label" title={item.label}>
+              {item.label}
+            </span>
+            <span className="countdown-row-value">
+              {formatDurationSeconds(item.durationSeconds ?? 0)}
+            </span>
+          </button>
+        ))}
+        {now !== undefined &&
+          dateCountdowns.map((item) => {
+            if (!item.targetDate) return null;
+            const days = dateRemainingDays(item.targetDate, now);
+            return (
+              <div
+                key={item.id}
+                className={`countdown-row is-date ${days === 0 ? "is-today" : days < 0 ? "is-past" : ""}`}
+              >
+                <span className="countdown-row-label" title={item.label}>
+                  <CalendarDays size={12} aria-hidden="true" />
+                  <span>{item.label}</span>
+                </span>
+                <span className="countdown-row-value">
+                  {formatDateCountdown(days, language)}
+                </span>
+              </div>
+            );
+          })}
+        {durationCountdowns.length === 0 && dateCountdowns.length === 0 && (
+          <span className="countdown-empty">{t("设置里还没有时长倒计时")}</span>
+        )}
+      </div>
       <div className="countdown-picker-actions">
         <button
           onClick={() => {
@@ -160,31 +201,58 @@ export function TimerPage({
               pomodoro.longBreakEvery,
             )}/${pomodoro.longBreakEvery}`}
           >
-            {Array.from({ length: pomodoro.longBreakEvery }, (_, index) =>
-              index <
-              Math.min(pomodoroProgress.cycle, pomodoro.longBreakEvery) ? (
-                <img
-                  key={index}
-                  className="pomodoro-tomato"
-                  src={pomodoroClock}
-                  alt=""
-                  draggable={false}
-                />
-              ) : (
-                <img
-                  key={index}
-                  className="pomodoro-tomato is-off"
-                  src={pomodoroClock}
-                  alt=""
-                  draggable={false}
-                />
-              ),
-            )}
+            {pomodoro.longBreakEvery > 5
+              ? `${Math.min(pomodoroProgress.cycle, pomodoro.longBreakEvery)}/${pomodoro.longBreakEvery}`
+              : Array.from({ length: pomodoro.longBreakEvery }, (_, index) =>
+                  index <
+                  Math.min(pomodoroProgress.cycle, pomodoro.longBreakEvery) ? (
+                    <img
+                      key={index}
+                      className="pomodoro-tomato"
+                      src={pomodoroClock}
+                      alt=""
+                      draggable={false}
+                    />
+                  ) : (
+                    <img
+                      key={index}
+                      className="pomodoro-tomato is-off"
+                      src={pomodoroClock}
+                      alt=""
+                      draggable={false}
+                    />
+                  ),
+                )}
           </span>
           <i aria-hidden="true" />
           <span>
-            {t("今日")} {pomodoroProgress.completedToday} {t("个番茄")}
+            {t("今日")} {pomodoroProgress.completedToday}{" "}
+            {whiteNoise === "none" && t("个番茄")}
           </span>
+          {whiteNoise !== "none" && (
+            <>
+              <i aria-hidden="true" />
+              <button
+                type="button"
+                className={`timer-noise-chip ${whiteNoiseActive ? "is-playing" : ""} ${whiteNoiseMuted ? "is-muted" : ""}`}
+                aria-pressed={!whiteNoiseMuted}
+                aria-label={`${t("白噪音")} · ${t(whiteNoiseLabelKey(whiteNoise))}`}
+                title={`${t("白噪音")} · ${t(whiteNoiseLabelKey(whiteNoise))}`}
+                onClick={onToggleWhiteNoise}
+              >
+                {whiteNoiseMuted ? (
+                  <VolumeX size={11} aria-hidden="true" />
+                ) : (
+                  <Volume2 size={11} aria-hidden="true" />
+                )}
+                <span>
+                  {whiteNoiseMuted
+                    ? t("关闭")
+                    : t(whiteNoiseLabelKey(whiteNoise))}
+                </span>
+              </button>
+            </>
+          )}
         </div>
       )}
       {timer.status === "idle" ? (

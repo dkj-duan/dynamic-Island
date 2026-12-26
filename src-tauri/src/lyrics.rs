@@ -23,19 +23,7 @@ fn normalized(s: &str) -> String {
         .collect()
 }
 fn request(url: &str, referer: &str, query: &[(&str, &str)]) -> Result<serde_json::Value, String> {
-    use std::net::ToSocketAddrs;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
-        .redirects(0)
-        .resolver(|host: &str| {
-            let mut addresses: Vec<_> = host.to_socket_addrs()?.collect();
-            addresses.sort_by_key(|address| address.is_ipv6());
-            Ok(addresses)
-        })
-        .tls_connector(std::sync::Arc::new(
-            native_tls::TlsConnector::new().map_err(|_| "歌词连接初始化失败".to_string())?,
-        ))
-        .build();
+    let agent = crate::http::agent()?;
     let mut req = agent
         .get(url)
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")

@@ -15,8 +15,16 @@ export function useAudioDevices(active: boolean) {
   const [feedback, setFeedback] = useState<Feedback>(null);
   // A refresh that started before a switch must not overwrite the new state.
   const generation = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    if (!mounted.current) return;
     if (!isTauri()) {
       setFailed(true);
       return;
@@ -24,12 +32,12 @@ export function useAudioDevices(active: boolean) {
     const current = generation.current;
     try {
       const list = await invoke<AudioDevice[]>("get_audio_devices");
-      if (current !== generation.current) return;
+      if (!mounted.current || current !== generation.current) return;
       setDevices(list);
       setFailed(false);
     } catch (error) {
       console.error("Unable to read audio devices", error);
-      if (current === generation.current) setFailed(true);
+      if (mounted.current && current === generation.current) setFailed(true);
     }
   }, []);
 
@@ -38,6 +46,7 @@ export function useAudioDevices(active: boolean) {
     const first = window.setTimeout(() => void load(), 0);
     const id = window.setInterval(() => void load(), 5000);
     return () => {
+      generation.current += 1;
       window.clearTimeout(first);
       window.clearInterval(id);
     };
@@ -64,19 +73,22 @@ export function useAudioDevices(active: boolean) {
               : item,
           ) ?? current,
       );
-      setDevices(await switchDefaultAudioDevice(device));
+      const list = await switchDefaultAudioDevice(device);
+      if (!mounted.current) return;
+      setDevices(list);
       setFeedback({
         text: audioSwitchMessage(device.direction),
         error: false,
       });
     } catch (error) {
       await load();
+      if (!mounted.current) return;
       setFeedback({
         text: audioSwitchMessage(device.direction, error),
         error: true,
       });
     } finally {
-      setSwitching("");
+      if (mounted.current) setSwitching("");
     }
   }
 

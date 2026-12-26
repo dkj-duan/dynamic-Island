@@ -38,10 +38,23 @@ describe("quota rings", () => {
     const item = { label: "每周", value: " 55% " };
     expect(quotaRings([item])).toEqual([{ item, percent: 55 }]);
   });
+  it("picks the top two primary rings for four-bucket Antigravity quotas", () => {
+    const items = [
+      { label: "Gemini 5 小时", value: "50%", resetAt: 1_798_317_105 },
+      { label: "Gemini 本周", value: "27%", resetAt: 1_798_436_289 },
+      { label: "Claude/GPT 5 小时", value: "100%" },
+      { label: "Claude/GPT 本周", value: "50%", resetAt: 1_798_610_452 },
+    ];
+    expect(quotaRings(items)).toEqual([
+      { item: items[0], percent: 50 },
+      { item: items[1], percent: 27 },
+    ]);
+  });
 });
 describe("provider names", () => {
   it("maps known providers and passes unknown ids through", () => {
     expect(aiProviderName("codex-local")).toBe("Codex");
+    expect(aiProviderName("antigravity-local")).toBe("Antigravity");
     expect(aiProviderName("kimi-local")).toBe("Kimi");
     expect(aiProviderName("minimax-global")).toBe("MiniMax 国际");
     expect(aiProviderName("future-provider")).toBe("future-provider");

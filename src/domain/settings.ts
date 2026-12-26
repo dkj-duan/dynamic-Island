@@ -3,6 +3,7 @@ import {
   parseLanguage,
   type Language,
 } from "../services/i18n";
+import { ISLAND_PAGES, type IslandTab } from "./islandPages";
 
 export type ExpandTrigger = "click" | "hover";
 
@@ -21,8 +22,28 @@ export const idleWidgetIds = [
   "countdown",
   "sedentary",
   "mascot",
+  "perf",
 ] as const;
 export type IdleWidgetId = (typeof idleWidgetIds)[number];
+
+export const whiteNoiseKinds = ["none", "rain", "pink", "brown"] as const;
+export type WhiteNoiseKind = (typeof whiteNoiseKinds)[number];
+
+export type StatusNoticeFilters = {
+  volume: boolean;
+  brightness: boolean;
+  power: boolean;
+  bluetooth: boolean;
+  audioDevice: boolean;
+};
+
+export const defaultStatusNoticeFilters: StatusNoticeFilters = {
+  volume: true,
+  brightness: true,
+  power: true,
+  bluetooth: true,
+  audioDevice: true,
+};
 
 /** The capsule is 338px wide; six compact widgets are the safe ceiling. */
 export const MAX_IDLE_WIDGETS = 6;
@@ -241,6 +262,18 @@ export interface AppearanceSettings {
   taskbarMode: boolean;
   /** Dock the capsule when a drag release lands near the monitor top. */
   snapToTop: boolean;
+  islandPagesOrder: IslandTab[];
+  hiddenIslandPages: IslandTab[];
+  scrollVolumeEnabled: boolean;
+  soundEnabled: boolean;
+  soundVolume: number;
+  whiteNoise: WhiteNoiseKind;
+  dndEnabled: boolean;
+  statusNoticeFilters: StatusNoticeFilters;
+  notificationBlockedApps: string[];
+  targetMonitorId: string | null;
+  hotkeyMicMute: HotkeySetting | null;
+  hotkeyDnd: HotkeySetting | null;
 }
 export const defaultAppearance: AppearanceSettings = {
   expandedShape: "classic",
@@ -278,7 +311,30 @@ export const defaultAppearance: AppearanceSettings = {
   fullscreenAvoid: true,
   taskbarMode: false,
   snapToTop: true,
+  islandPagesOrder: ISLAND_PAGES.map((page) => page.id),
+  hiddenIslandPages: [],
+  scrollVolumeEnabled: false,
+  soundEnabled: false,
+  soundVolume: 60,
+  whiteNoise: "none",
+  dndEnabled: false,
+  statusNoticeFilters: { ...defaultStatusNoticeFilters },
+  notificationBlockedApps: [],
+  targetMonitorId: null,
+  hotkeyMicMute: null,
+  hotkeyDnd: null,
 };
+
+export function visibleIslandPages(
+  appearance: Pick<
+    AppearanceSettings,
+    "islandPagesOrder" | "hiddenIslandPages"
+  >,
+): IslandTab[] {
+  return appearance.islandPagesOrder.filter(
+    (id) => !appearance.hiddenIslandPages.includes(id),
+  );
+}
 
 function parseHotkey(value: unknown): HotkeySetting | null {
   if (value === null) return null;
@@ -333,6 +389,7 @@ function parseIdleWidgets(value: unknown, version: number): IdleWidgetId[] {
       typeof item !== "string" ||
       !idleWidgetIds.includes(item as IdleWidgetId) ||
       (item === "mascot" && version < 11) ||
+      (item === "perf" && version < 33) ||
       widgets.includes(item as IdleWidgetId)
     ) {
       throw new Error("闲时内容无效");
@@ -342,44 +399,107 @@ function parseIdleWidgets(value: unknown, version: number): IdleWidgetId[] {
   return widgets;
 }
 
+function parseIslandPages(value: unknown, hidden: boolean): IslandTab[] {
+  if (
+    !Array.isArray(value) ||
+    (hidden
+      ? value.length >= ISLAND_PAGES.length
+      : value.length !== ISLAND_PAGES.length)
+  ) {
+    throw new Error("灵动岛页面数量无效");
+  }
+  const pages: IslandTab[] = [];
+  for (const id of value) {
+    const page = ISLAND_PAGES.find((page) => page.id === id);
+    if (!page || pages.includes(page.id)) throw new Error("灵动岛页面无效");
+    pages.push(page.id);
+  }
+  return pages;
+}
+
+function parseStatusFilters(value: unknown): StatusNoticeFilters {
+  const keys = Object.keys(
+    defaultStatusNoticeFilters,
+  ) as (keyof StatusNoticeFilters)[];
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== keys.length
+  ) {
+    throw new Error("状态提醒设置无效");
+  }
+  const filters = { ...defaultStatusNoticeFilters };
+  for (const key of keys) {
+    const enabled = (value as Record<string, unknown>)[key];
+    if (typeof enabled !== "boolean") throw new Error("状态提醒设置无效");
+    filters[key] = enabled;
+  }
+  return filters;
+}
+
+function parseBlockedApps(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 32)
+    throw new Error("通知黑名单无效");
+  const apps = new Map<string, string>();
+  for (const raw of value) {
+    const name = typeof raw === "string" ? raw.trim() : "";
+    if (!name || [...name].length > 64) throw new Error("通知应用名称无效");
+    const key = name.toLowerCase();
+    if (!apps.has(key)) apps.set(key, name);
+  }
+  return [...apps.values()];
+}
+
+function parseV33Fields(item: Record<string, unknown> | AppearanceSettings) {
+  if (
+    typeof item.scrollVolumeEnabled !== "boolean" ||
+    typeof item.soundEnabled !== "boolean" ||
+    typeof item.dndEnabled !== "boolean" ||
+    typeof item.soundVolume !== "number" ||
+    !Number.isInteger(item.soundVolume) ||
+    item.soundVolume < 0 ||
+    item.soundVolume > 100 ||
+    !whiteNoiseKinds.includes(item.whiteNoise as WhiteNoiseKind)
+  ) {
+    throw new Error("声音或勿扰设置无效");
+  }
+  const monitor = item.targetMonitorId;
+  if (
+    monitor !== null &&
+    (typeof monitor !== "string" ||
+      !monitor.trim() ||
+      [...monitor].length > 128)
+  )
+    throw new Error("显示器标识无效");
+  return {
+    islandPagesOrder: parseIslandPages(item.islandPagesOrder, false),
+    hiddenIslandPages: parseIslandPages(item.hiddenIslandPages, true),
+    scrollVolumeEnabled: item.scrollVolumeEnabled,
+    soundEnabled: item.soundEnabled,
+    soundVolume: item.soundVolume,
+    whiteNoise: item.whiteNoise as WhiteNoiseKind,
+    dndEnabled: item.dndEnabled,
+    statusNoticeFilters: parseStatusFilters(item.statusNoticeFilters),
+    notificationBlockedApps: parseBlockedApps(item.notificationBlockedApps),
+    targetMonitorId: monitor,
+    hotkeyMicMute: parseHotkey(item.hotkeyMicMute),
+    hotkeyDnd: parseHotkey(item.hotkeyDnd),
+  };
+}
+
+export const APPEARANCE_VERSION = 33;
+
 /** Reject malformed or future data instead of silently overwriting it. */
 export function parseAppearance(value: unknown): AppearanceSettings {
   if (typeof value !== "object" || value === null)
     throw new Error("设置格式无效");
   const item = value as Record<string, unknown>;
   if (
-    (item.version !== 1 &&
-      item.version !== 2 &&
-      item.version !== 3 &&
-      item.version !== 4 &&
-      item.version !== 5 &&
-      item.version !== 6 &&
-      item.version !== 7 &&
-      item.version !== 8 &&
-      item.version !== 9 &&
-      item.version !== 10 &&
-      item.version !== 11 &&
-      item.version !== 12 &&
-      item.version !== 13 &&
-      item.version !== 14 &&
-      item.version !== 15 &&
-      item.version !== 16 &&
-      item.version !== 17 &&
-      item.version !== 18 &&
-      item.version !== 19 &&
-      item.version !== 20 &&
-      item.version !== 21 &&
-      item.version !== 22 &&
-      item.version !== 23 &&
-      item.version !== 24 &&
-      item.version !== 25 &&
-      item.version !== 26 &&
-      item.version !== 27 &&
-      item.version !== 28 &&
-      item.version !== 29 &&
-      item.version !== 30 &&
-      item.version !== 31 &&
-      item.version !== 32) ||
+    typeof item.version !== "number" ||
+    !Number.isInteger(item.version) ||
+    item.version < 1 ||
+    item.version > APPEARANCE_VERSION ||
     typeof item.scale !== "number" ||
     !Number.isFinite(item.scale) ||
     item.scale < 0.8 ||
@@ -416,9 +536,12 @@ export function parseAppearance(value: unknown): AppearanceSettings {
     item.version >= 5
       ? parseLanguage(item.language)
       : defaultAppearance.language;
+  if (item.version >= 33 && language !== item.language) {
+    throw new Error("语言设置无效");
+  }
   const idleWidgets: IdleWidgetId[] =
     item.version >= 6
-      ? parseIdleWidgets(item.idleWidgets, item.version as number)
+      ? parseIdleWidgets(item.idleWidgets, item.version)
       : item.showClock
         ? ["clock", "quota"]
         : ["quota"];
@@ -645,5 +768,6 @@ export function parseAppearance(value: unknown): AppearanceSettings {
     fullscreenAvoid,
     taskbarMode,
     snapToTop,
+    ...parseV33Fields(item.version >= 33 ? item : defaultAppearance),
   };
 }

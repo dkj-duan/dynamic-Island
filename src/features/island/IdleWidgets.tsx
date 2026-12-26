@@ -2,11 +2,12 @@ import {
   Fragment,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { Check } from "lucide-react";
+import { CalendarDays, Check, Cpu } from "lucide-react";
 import { quotaRings } from "../../domain/aiQuota";
 import {
   MAX_IDLE_WIDGETS,
@@ -15,7 +16,7 @@ import {
 } from "../../domain/settings";
 import { QuotaRings } from "../ai/QuotaRings";
 import { ProviderIcon } from "../ai/ProviderIcon";
-import { formatCountdown } from "../../domain/countdown";
+import { formatCountdown, formatDateCountdown } from "../../domain/countdown";
 import { t } from "../../services/i18n";
 import {
   availableIdleWidgets,
@@ -38,23 +39,6 @@ import pomodoroClock from "../../assets/pomodoro-clock.png";
 import { IslandMascot } from "./IslandMascot";
 import type { MascotReaction } from "../../domain/mascotReaction";
 
-function CompactClock() {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return (
-    <span className="compact-clock">
-      {now.toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      })}
-    </span>
-  );
-}
-
 function IdleArt({
   src,
   className = "idle-widget-img",
@@ -70,11 +54,6 @@ function IdleArt({
 }
 
 const MAX_IDLE_WIDTH = 338;
-/**
- * How much spare room justifies relaxing a compact level. Must exceed the
- * width a single step reclaims (~20px: gaps, font and padding), so a level
- * that genuinely prevents clipping never oscillates on and off.
- */
 const demoMusic = [
   { title: "Midnight Drive", artist: "Nova Lane" },
   { title: "晚风漫游", artist: "Luna" },
@@ -84,13 +63,14 @@ const demoMusic = [
 
 /** Real media when available; otherwise rotate through sample tracks. */
 function useIdleMusic(
+  preview: boolean,
   real?: { title: string; artist: string; artwork?: string | null } | null,
 ) {
   const [index, setIndex] = useState(() =>
     Math.floor(Math.random() * demoMusic.length),
   );
   useEffect(() => {
-    if (real) return;
+    if (!preview || real) return;
     const timer = window.setInterval(() => {
       setIndex((current) => {
         if (demoMusic.length < 2) return current;
@@ -102,7 +82,7 @@ function useIdleMusic(
       });
     }, 45_000);
     return () => window.clearInterval(timer);
-  }, [real]);
+  }, [preview, real]);
   return real ?? demoMusic[index];
 }
 
@@ -151,9 +131,81 @@ export function IdleWidgets({
           ? { now, changeWindowMs, changeShownAt }
           : undefined,
       );
-  const music = useIdleMusic(data.music);
+  const music = useIdleMusic(preview === true, data.music);
+  // Settings has no island clock. Only that preview needs its own minute beat.
+  const [previewNow, setPreviewNow] = useState(Date.now);
+  const previewClock = preview && widgets.includes("clock");
+  useEffect(() => {
+    if (!previewClock) return;
+    const timer = window.setTimeout(
+      () => setPreviewNow(Date.now()),
+      60_000 - (Date.now() % 60_000),
+    );
+    return () => window.clearTimeout(timer);
+  }, [previewClock, previewNow]);
+  const clock = useMemo(
+    () =>
+      new Intl.DateTimeFormat(appearance.language, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }),
+    [appearance.language],
+  );
   const mascotPose = mascotReaction ?? (data.music ? "listening" : null);
+  // Measure only text actually painted by active widgets. Raw countdown
+  // milliseconds, media position and other invisible changes do not affect fit.
+  function widgetText(id: IdleWidgetId) {
+    if (id === "clock") return clock.format(now ?? previewNow);
+    if (id === "water" && data.water) return data.water.percent + "%";
+    if (id === "pomodoro")
+      return appearance.pomodoroView === "focus" && data.focusMinutes != null
+        ? `${data.focusMinutes}${t("分")}`
+        : appearance.pomodoroView === "cycle" && data.pomodoroCycle
+          ? `${data.pomodoroCycle.done}/${data.pomodoroCycle.total}`
+          : (data.pomodoros ?? 0);
+    if (id === "battery" && data.battery) return data.battery.percent + "%";
+    if (id === "focus" && data.focusMinutes != null)
+      return `${data.focusMinutes}${t("分")}`;
+    if (id === "streak" && data.streak != null)
+      return `${data.streak}${t("天")}`;
+    if (id === "volume" && data.volume)
+      return data.volume.muted ? t("静音") : `${data.volume.percent}%`;
+    if (id === "bluetooth" && data.bluetooth)
+      return data.bluetooth.battery + "%";
+    if (id === "countdown" && data.countdown) {
+      if (data.countdown.daysLeft !== undefined) {
+        return formatDateCountdown(
+          data.countdown.daysLeft,
+          appearance.language,
+        );
+      }
+      return data.countdown.reached
+        ? t("已到")
+        : formatCountdown(data.countdown.remainingMs);
+    }
+    if (id === "perf" && data.perf) return data.perf.text;
+    if (id === "waterTimer" && data.waterTimer)
+      return "done" in data.waterTimer
+        ? t("已达标")
+        : "soon" in data.waterTimer
+          ? t("即将")
+          : "minutes" in data.waterTimer
+            ? `${data.waterTimer.minutes}${t("分")}`
+            : data.waterTimer.at;
+    if (id === "sedentary" && data.sedentary)
+      return data.sedentary.reached
+        ? t("已达标")
+        : `${data.sedentary.minutes}${t("分")}`;
+    return "";
+  }
+  const labels = widgets.map(widgetText);
   const widgetKey = widgets.join(",");
+  const layoutKey =
+    labels.join("|") +
+    (widgets.includes("quota") && data.quota
+      ? ":" + quotaRings(data.quota.items).length
+      : "");
   const reportedWidth = useRef(0);
   // The preview is not bound by the island's on-screen width; its wider cap
   // keeps every ambient widget readable for drag ordering. Message marks sit
@@ -196,7 +248,10 @@ export function IdleWidgets({
   }, [
     widgetKey,
     fitLevel,
-    data,
+    layoutKey,
+    reservedWidth,
+    preview,
+    appearance.pomodoroView,
     onWidthChange,
     widthCap,
     appearance.idleStyle,
@@ -205,14 +260,13 @@ export function IdleWidgets({
 
   function applyMove(from: IdleWidgetId, to: IdleWidgetId) {
     if (!onReorder || from === to) return;
-    // A drop swaps the two widgets in place: every other icon keeps its
-    // slot, so a stray drag never shuffles the whole row.
+    // Move to the indicated slot while keeping other widgets in order.
     const order = [...appearance.idleWidgets];
     const fromIndex = order.indexOf(from);
     const toIndex = order.indexOf(to);
     if (fromIndex < 0 || toIndex < 0) return;
-    order[fromIndex] = to;
-    order[toIndex] = from;
+    order.splice(fromIndex, 1);
+    order.splice(toIndex, 0, from);
     onReorder(order);
   }
 
@@ -240,12 +294,12 @@ export function IdleWidgets({
       target = next && next !== id ? next : null;
       setOverId(target);
     };
-    const finish = () => {
+    const finish = (event?: PointerEvent) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
       stopDrag.current = null;
-      if (moved && target) applyMove(id, target);
+      if (event?.type === "pointerup" && moved && target) applyMove(id, target);
       setDragId(null);
       setOverId(null);
     };
@@ -302,7 +356,16 @@ export function IdleWidgets({
       return `${data.bluetooth.name} · ${data.bluetooth.battery}%`;
     }
     if (id === "countdown" && data.countdown) {
-      return `${data.countdown.label} · ${data.countdown.reached ? t("已到") : formatCountdown(data.countdown.remainingMs)}`;
+      const value =
+        data.countdown.daysLeft !== undefined
+          ? formatDateCountdown(data.countdown.daysLeft, appearance.language)
+          : data.countdown.reached
+            ? t("已到")
+            : formatCountdown(data.countdown.remainingMs);
+      return `${data.countdown.label} · ${value}`;
+    }
+    if (id === "perf" && data.perf) {
+      return `${t("系统性能")} · ${data.perf.text}${data.perf.highLoad ? ` · ${t("高负载")}` : ""}`;
     }
     if (id === "waterTimer" && data.waterTimer) {
       if ("done" in data.waterTimer) return t("今日饮水已达标");
@@ -329,11 +392,17 @@ export function IdleWidgets({
       ref={rootRef}
     >
       {widgets.map((id, index) => {
+        const text = labels[index];
         const lowBattery =
           id === "battery" && (data.battery?.percent ?? 100) <= 20;
         const waterDone =
           id === "waterTimer" && !!data.waterTimer && "done" in data.waterTimer;
-        const countdownDone = id === "countdown" && !!data.countdown?.reached;
+        const countdownDone =
+          id === "countdown" &&
+          !!data.countdown?.reached &&
+          (data.countdown.daysLeft === undefined ||
+            data.countdown.daysLeft === 0);
+        const perfHighLoad = id === "perf" && !!data.perf?.highLoad;
         // The daily goal met: a calm goal-met state instead of the near/over
         // tones — the nudges keep running, the chip stops nagging.
         const sedentaryDone = id === "sedentary" && !!data.sedentary?.reached;
@@ -353,7 +422,25 @@ export function IdleWidgets({
               <span className="idle-queued-divider" aria-hidden="true" />
             )}
             <span
-              className={`idle-widget idle-widget-${id} ${lowBattery ? "is-low" : ""} ${waterDone || countdownDone || sedentaryDone ? "is-done" : ""} ${sedentaryNear ? "is-near" : ""} ${sedentaryOver ? "is-over" : ""} ${onReorder ? "is-draggable" : ""} ${dragId === id ? "is-dragging" : ""} ${overId === id ? "is-drop-target" : ""} ${queued ? "is-queued" : ""}`}
+              className={[
+                "idle-widget",
+                `idle-widget-${id}`,
+                lowBattery && "is-low",
+                perfHighLoad && "is-high-load",
+                (waterDone || countdownDone || sedentaryDone) && "is-done",
+                sedentaryNear && "is-near",
+                sedentaryOver && "is-over",
+                onReorder && "is-draggable",
+                dragId === id && "is-dragging",
+                overId === id && "is-drop-target",
+                overId === id &&
+                  dragId &&
+                  widgets.indexOf(dragId) < index &&
+                  "is-drop-after",
+                queued && "is-queued",
+              ]
+                .filter(Boolean)
+                .join(" ")}
               key={id}
               data-idle-widget={id}
               title={widgetTitle(id)}
@@ -363,7 +450,7 @@ export function IdleWidgets({
               {id === "clock" && (
                 <>
                   <IdleArt src={clockIcon} />
-                  <CompactClock />
+                  <span className="compact-clock">{text}</span>
                 </>
               )}
               {id === "quota" && data.quota && (
@@ -395,67 +482,65 @@ export function IdleWidgets({
                   >
                     <img className="idle-widget-drop" src={waterDrop} alt="" />
                   </span>
-                  <span>{data.water.percent}%</span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "pomodoro" && (
                 <>
                   <IdleArt className="idle-widget-tomato" src={pomodoroClock} />
-                  <span>
-                    {appearance.pomodoroView === "focus" &&
-                    data.focusMinutes != null
-                      ? `${data.focusMinutes}${t("分")}`
-                      : appearance.pomodoroView === "cycle" &&
-                          data.pomodoroCycle
-                        ? `${data.pomodoroCycle.done}/${data.pomodoroCycle.total}`
-                        : (data.pomodoros ?? 0)}
-                  </span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "battery" && data.battery && (
                 <>
                   <IdleArt src={batteryIcon} />
-                  <span>{data.battery.percent}%</span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "focus" && data.focusMinutes != null && (
                 <>
                   <IdleArt src={focusIcon} />
-                  <span>{`${data.focusMinutes}${t("分")}`}</span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "streak" && data.streak != null && (
                 <>
                   <IdleArt src={streakIcon} />
-                  <span>{`${data.streak}${t("天")}`}</span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "volume" && data.volume && (
                 <>
                   <IdleArt src={volumeIcon} />
-                  <span>
-                    {data.volume.muted ? t("静音") : `${data.volume.percent}%`}
-                  </span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "bluetooth" && data.bluetooth && (
                 <>
                   <IdleArt src={bluetoothIcon} />
-                  <span>{data.bluetooth.battery}%</span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "countdown" && data.countdown && (
                 <>
-                  {data.countdown.reached ? (
+                  {data.countdown.daysLeft !== undefined ? (
+                    <CalendarDays size={14} aria-hidden="true" />
+                  ) : data.countdown.reached ? (
                     <Check size={14} aria-hidden="true" />
                   ) : (
                     <IdleArt src={countdownIcon} />
                   )}
-                  <span>
-                    {data.countdown.reached
-                      ? t("已到")
-                      : formatCountdown(data.countdown.remainingMs)}
-                  </span>
+                  <span>{text}</span>
+                </>
+              )}
+              {id === "perf" && data.perf && (
+                <>
+                  <Cpu
+                    size={14}
+                    className="idle-widget-perf-icon"
+                    aria-hidden="true"
+                  />
+                  <span>{text}</span>
                 </>
               )}
               {id === "waterTimer" && data.waterTimer && (
@@ -465,15 +550,7 @@ export function IdleWidgets({
                   ) : (
                     <IdleArt src={waterTimerIcon} />
                   )}
-                  <span>
-                    {"done" in data.waterTimer
-                      ? t("已达标")
-                      : "soon" in data.waterTimer
-                        ? t("即将")
-                        : "minutes" in data.waterTimer
-                          ? `${data.waterTimer.minutes}${t("分")}`
-                          : data.waterTimer.at}
-                  </span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "sedentary" && data.sedentary && (
@@ -483,11 +560,7 @@ export function IdleWidgets({
                   ) : (
                     <IdleArt src={sedentaryChair} />
                   )}
-                  <span>
-                    {data.sedentary.reached
-                      ? t("已达标")
-                      : `${data.sedentary.minutes}${t("分")}`}
-                  </span>
+                  <span>{text}</span>
                 </>
               )}
               {id === "mascot" && (
@@ -510,7 +583,6 @@ export function IdleWidgets({
                     </span>
                   )}
                   <span className="idle-widget-wave" aria-hidden="true">
-                    <i />
                     <i />
                     <i />
                     <i />

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Alert,
   App,
   Button,
   Col,
@@ -11,28 +12,33 @@ import {
   Row,
   Segmented,
   Select,
-  Tag,
   Typography,
 } from "antd";
 import {
+  CalendarOutlined,
   ClockCircleOutlined,
   DeleteOutlined,
   EditOutlined,
   HourglassOutlined,
   PlusOutlined,
+  PushpinFilled,
+  PushpinOutlined,
 } from "@ant-design/icons";
 import { isTauri } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
 import {
+  COUNTDOWN_VERSION,
   MAX_COUNTDOWNS,
+  dateRemainingDays,
   defaultCountdowns,
+  formatDateCountdown,
   formatDurationSeconds,
   type CountdownItem,
   type CountdownKind,
   type CountdownSettings as CountdownSettingsValue,
 } from "../../domain/countdown";
 import {
-  loadCountdowns,
+  loadCountdownsStrict,
   saveCountdowns,
 } from "../../services/countdownRepository";
 import { Section } from "./ui/Section";
@@ -43,6 +49,7 @@ type Draft = {
   label: string;
   kind: CountdownKind;
   targetTime: string;
+  targetDate: string;
   minutes: string;
   seconds: string;
 };
@@ -57,13 +64,34 @@ const minuteOptions = Array.from({ length: 60 }, (_, minute) => ({
   label: String(minute).padStart(2, "0"),
 }));
 
+function defaultTargetDate(): string {
+  const date = new Date(Date.now() + 86_400_000);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function isValidIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d\d-\d\d$/.test(value) || value.startsWith("0000")) {
+    return false;
+  }
+  const parsed = new Date(value + "T00:00:00Z");
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
+  );
+}
+
 function draftFor(item?: CountdownItem): Draft {
+  const fallbackDate = defaultTargetDate();
   if (!item) {
     return {
       id: null,
       label: "",
       kind: "target",
       targetTime: "18:00",
+      targetDate: fallbackDate,
       minutes: "",
       seconds: "00",
     };
@@ -74,6 +102,18 @@ function draftFor(item?: CountdownItem): Draft {
       label: item.label,
       kind: "target",
       targetTime: item.targetTime ?? "18:00",
+      targetDate: fallbackDate,
+      minutes: "",
+      seconds: "00",
+    };
+  }
+  if (item.kind === "date") {
+    return {
+      id: item.id,
+      label: item.label,
+      kind: "date",
+      targetTime: "18:00",
+      targetDate: item.targetDate ?? fallbackDate,
       minutes: "",
       seconds: "00",
     };
@@ -84,6 +124,7 @@ function draftFor(item?: CountdownItem): Draft {
     label: item.label,
     kind: "duration",
     targetTime: "18:00",
+    targetDate: fallbackDate,
     minutes: String(Math.floor(seconds / 60)),
     seconds: String(seconds % 60).padStart(2, "0"),
   };
@@ -101,23 +142,43 @@ export function CountdownSettings() {
   const [settings, setSettings] =
     useState<CountdownSettingsValue>(defaultCountdowns);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
+  const ready = loadStatus === "ready";
   const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     let active = true;
-    void loadCountdowns().then((stored) => {
-      if (active) setSettings(stored);
-    });
+    void loadCountdownsStrict()
+      .then((stored) => {
+        if (!active) return;
+        setSettings(stored);
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (active) setLoadStatus("error");
+      });
     return () => {
       active = false;
     };
   }, []);
 
   async function persist(next: CountdownSettingsValue) {
+    if (!ready || !desktop || busy) return false;
     setBusy(true);
+    const payload: CountdownSettingsValue = {
+      ...next,
+      version: COUNTDOWN_VERSION,
+    };
     try {
-      await saveCountdowns(next);
-      setSettings(next);
+      await saveCountdowns(payload);
+      setSettings(payload);
       if (isTauri()) {
         void emitTo("island", "countdowns-changed").catch(() => {});
       }
@@ -150,6 +211,21 @@ export function CountdownSettings() {
         kind: "target",
         targetTime: draft.targetTime,
         durationSeconds: null,
+        targetDate: null,
+      };
+    } else if (draft.kind === "date") {
+      const value = draft.targetDate.trim();
+      if (!isValidIsoDate(value)) {
+        message.error(t("请输入有效日期"));
+        return;
+      }
+      item = {
+        id,
+        label,
+        kind: "date",
+        targetTime: null,
+        durationSeconds: null,
+        targetDate: value,
       };
     } else {
       const minutes = Number(draft.minutes || "0");
@@ -169,6 +245,7 @@ export function CountdownSettings() {
         kind: "duration",
         targetTime: null,
         durationSeconds: minutes * 60 + seconds,
+        targetDate: null,
       };
     }
     const exists = settings.items.some((entry) => entry.id === id);
@@ -207,8 +284,21 @@ export function CountdownSettings() {
     draft?.targetTime ?? "00:00"
   ).split(":");
 
+  if (loadStatus === "error") {
+    return (
+      <Alert
+        type="error"
+        showIcon
+        title={t(
+          "无法读取已保存的设置。为保护原有数据，已禁用保存。请重新打开此页再试。",
+        )}
+      />
+    );
+  }
+  if (!ready) return <Typography.Text>{t("正在读取设置…")}</Typography.Text>;
+
   return (
-    <div className="antd-stack">
+    <div className="antd-stack settings-detail countdown-page">
       <Section
         title={t("倒计时")}
         description={t("空闲胶囊只显示选中的一条。")}
@@ -226,27 +316,13 @@ export function CountdownSettings() {
           />
         }
       >
-        <div className="antd-setting-row">
-          <div className="antd-setting-copy">
-            <div className="antd-setting-title">
-              {islandItem
-                ? `${t("空闲胶囊显示")} ${islandItem.label}`
-                : t("空闲胶囊不显示倒计时")}
-            </div>
-          </div>
-          {islandItem && (
-            <Button
-              disabled={!desktop || busy}
-              onClick={() => void persist({ ...settings, islandId: null })}
-            >
-              {t("取消显示")}
-            </Button>
-          )}
-        </div>
         {settings.items.length === 0 ? (
           <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={t("还没有倒计时")}
+            image={<HourglassOutlined />}
+            className="countdown-empty"
+            description={t(
+              "还没有倒计时。添加下班时间或固定时长，选中后显示在空闲胶囊。",
+            )}
           >
             {desktop && settings.items.length < MAX_COUNTDOWNS && (
               <Button
@@ -262,42 +338,65 @@ export function CountdownSettings() {
           <div className="countdown-grid">
             {settings.items.map((item) => {
               const onIsland = islandItem?.id === item.id;
+              const dateDays =
+                item.kind === "date" && item.targetDate
+                  ? dateRemainingDays(item.targetDate, now)
+                  : null;
               return (
                 <div
                   key={item.id}
                   className={`countdown-card ${onIsland ? "is-island" : ""}`}
                 >
                   <div className="countdown-card-head">
-                    <span className="antd-list-icon">
+                    <span
+                      className={`detail-pill countdown-type is-${item.kind}`}
+                    >
                       {item.kind === "target" ? (
                         <ClockCircleOutlined />
+                      ) : item.kind === "date" ? (
+                        <CalendarOutlined />
                       ) : (
                         <HourglassOutlined />
                       )}
+                      {item.kind === "target"
+                        ? t("目标时间")
+                        : item.kind === "date"
+                          ? t("目标日期")
+                          : t("时长")}
                     </span>
-                    <strong className="countdown-card-title">
-                      {item.label}
-                    </strong>
-                    {onIsland && <Tag color="blue">{t("显示在岛上")}</Tag>}
-                  </div>
-                  <small className="countdown-card-time">
-                    {item.kind === "target"
-                      ? `${t("目标时间")} ${item.targetTime}`
-                      : `${t("时长")} ${formatDurationSeconds(item.durationSeconds ?? 0)}`}
-                  </small>
-                  <div className="countdown-card-actions">
-                    {!onIsland && (
-                      <Button
-                        type="link"
-                        size="small"
-                        disabled={!desktop || busy}
-                        onClick={() =>
-                          void persist({ ...settings, islandId: item.id })
-                        }
-                      >
-                        {t("显示在岛上")}
-                      </Button>
+                    {onIsland && (
+                      <span className="detail-pill pinned-pill">
+                        <PushpinFilled /> {t("显示在岛上")}
+                      </span>
                     )}
+                  </div>
+                  <strong className="countdown-card-title">{item.label}</strong>
+                  <div className="countdown-card-time">
+                    {item.kind === "target"
+                      ? item.targetTime
+                      : item.kind === "date"
+                        ? item.targetDate
+                        : formatDurationSeconds(item.durationSeconds ?? 0)}
+                    {dateDays !== null && (
+                      <small>{formatDateCountdown(dateDays)}</small>
+                    )}
+                  </div>
+                  <div className="countdown-card-actions">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<PushpinOutlined />}
+                      aria-pressed={onIsland}
+                      disabled={!desktop || busy}
+                      onClick={() =>
+                        void persist({
+                          ...settings,
+                          islandId: onIsland ? null : item.id,
+                        })
+                      }
+                    >
+                      {onIsland ? t("取消显示") : t("显示在岛上")}
+                    </Button>
                     <span className="countdown-card-tools">
                       <Button
                         type="text"
@@ -336,11 +435,14 @@ export function CountdownSettings() {
       </Section>
 
       <Modal
+        centered
+        className="detail-modal"
         open={!!draft}
         title={draft?.id ? t("编辑倒计时") : t("添加倒计时")}
         okText={t("保存")}
         cancelText={t("取消")}
         confirmLoading={busy}
+        okButtonProps={{ disabled: !desktop || !ready }}
         onCancel={() => setDraft(null)}
         onOk={() => void submit()}
         destroyOnHidden
@@ -367,6 +469,7 @@ export function CountdownSettings() {
                 options={[
                   { value: "target", label: t("目标时间") },
                   { value: "duration", label: t("时长") },
+                  { value: "date", label: t("目标日期") },
                 ]}
               />
             </Form.Item>
@@ -401,6 +504,17 @@ export function CountdownSettings() {
                   </Form.Item>
                 </Col>
               </Row>
+            ) : draft.kind === "date" ? (
+              <Form.Item label={t("目标日期")}>
+                <Input
+                  type="date"
+                  value={draft.targetDate}
+                  aria-label={t("选择日期")}
+                  onChange={(event) =>
+                    setDraft({ ...draft, targetDate: event.target.value })
+                  }
+                />
+              </Form.Item>
             ) : (
               <Row gutter={8}>
                 <Col span={12}>

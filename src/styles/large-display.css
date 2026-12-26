@@ -31,8 +31,15 @@
   font-size: 14px;
 }
 
-:root[data-large-display="true"] .preview-stage {
-  height: 148px;
+/* The root zoom already scales the settings window. Only enlarge type
+   when the logical viewport leaves enough room for the controls. */
+@media (min-width: 1280px) {
+  :root[data-large-display="true"] .antd-settings .antd-page-title {
+    font-size: 23px;
+  }
+  :root[data-large-display="true"] .antd-settings .ant-card-head-title {
+    font-size: 15px;
+  }
 }
 
 :root[data-large-display="true"] .theme-option-preview {

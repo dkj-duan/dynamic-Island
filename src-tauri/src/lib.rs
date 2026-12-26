@@ -7,9 +7,11 @@ use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 mod ai_quota;
 mod audio;
+mod background;
 #[cfg(target_os = "windows")]
 mod chat_shortcut;
 mod hotkeys;
+mod http;
 mod lyrics;
 mod mail;
 mod mascot_peek;
@@ -18,11 +20,16 @@ mod netease_log;
 #[cfg(target_os = "windows")]
 mod netease_timeline;
 mod notifications;
+#[cfg(windows)]
+mod perf;
+#[cfg(windows)]
+mod process_window;
 mod qq;
 #[cfg(target_os = "windows")]
 mod qq_tray;
 mod storage;
 mod system_status;
+mod updater;
 mod wechat;
 
 #[derive(Clone, Serialize)]
@@ -270,22 +277,12 @@ fn read_system_artwork(title: &str, artist: &str) -> Option<String> {
 fn read_netease_artwork(title: &str, artist: &str) -> Option<String> {
     use base64::Engine;
     use std::io::Read;
-    use std::net::ToSocketAddrs;
     let state = netease_log::current()?;
     if state.title != title || state.artist != artist {
         return None;
     }
     let url = state.artwork_url?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(6))
-        .redirects(0)
-        .resolver(|host: &str| {
-            let mut addresses: Vec<_> = host.to_socket_addrs()?.collect();
-            addresses.sort_by_key(|address| address.is_ipv6());
-            Ok(addresses)
-        })
-        .tls_connector(std::sync::Arc::new(native_tls::TlsConnector::new().ok()?))
-        .build();
+    let agent = crate::http::agent().ok()?;
     let response = agent.get(&url).call().ok()?;
     let mut bytes = Vec::new();
     response
@@ -447,6 +444,14 @@ unsafe extern "system" fn island_window_subclass(
     }
 }
 
+fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    if allowed.contains(&window.label()) {
+        Ok(())
+    } else {
+        Err("当前窗口不能执行此操作".into())
+    }
+}
+
 /// Opens the settings window and makes sure it is actually in front:
 /// restored if it was minimised, focused, and briefly pinned on top so the
 /// foreground window cannot bury it.
@@ -458,14 +463,24 @@ fn open_settings(app: tauri::AppHandle) -> Result<(), String> {
     window.show().map_err(|e| e.to_string())?;
     window.unminimize().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())?;
+    static OPEN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let generation = OPEN_GENERATION
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     set_settings_memory_target(&window, false);
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.set_always_on_top(false);
+        if !background::sleep(std::time::Duration::from_millis(300)) {
+            return;
         }
+        let _ = app.run_on_main_thread(move || {
+            if OPEN_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation
+                && let Some(window) = handle.get_webview_window("main")
+            {
+                let _ = window.set_always_on_top(false);
+            }
+        });
     });
     Ok(())
 }
@@ -483,7 +498,12 @@ fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+fn set_autostart(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    require_window(&window, &["main"])?;
     use tauri_plugin_autostart::ManagerExt;
     let manager = app.autolaunch();
     if enabled {
@@ -527,6 +547,9 @@ fn reveal_settings_window(app: tauri::AppHandle) -> Result<(), String> {
 /// a window that lost the flag is not recovered by tauri's flag setter.
 #[cfg(target_os = "windows")]
 fn raise_island(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     };
@@ -596,6 +619,35 @@ fn autostart_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 
+static DND_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct DndItem<R: tauri::Runtime>(CheckMenuItem<R>);
+
+fn sync_dnd(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    app.state::<DndItem<tauri::Wry>>()
+        .0
+        .set_checked(enabled)
+        .map_err(|e| e.to_string())?;
+    DND_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    app.emit("dnd-changed", enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_dnd_mode(window: tauri::WebviewWindow) -> Result<bool, String> {
+    require_window(&window, &["main", "island"])?;
+    Ok(DND_ENABLED.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[tauri::command]
+fn set_dnd_mode(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<(), String> {
+    require_window(&window, &["main", "island"])?;
+    sync_dnd(&app, enabled)
+}
+
 fn refresh_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Ok(menu) = build_tray_menu(app) else {
         return;
@@ -607,6 +659,13 @@ fn refresh_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Tray menu with a live output-device submenu (checkmark = current default).
 fn build_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
+    tray_menu_with_devices(app, audio::list().unwrap_or_default())
+}
+
+fn tray_menu_with_devices<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    list: Vec<audio::AudioDevice>,
+) -> tauri::Result<Menu<R>> {
     let show = MenuItem::with_id(app, "show", "显示设置", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let autostart = CheckMenuItem::with_id(
@@ -619,67 +678,65 @@ fn build_tray_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Resul
     )?;
     let separator = PredefinedMenuItem::separator(app)?;
     let devices = Submenu::with_id(app, "audio", "输出设备", true)?;
-    match audio::list() {
-        Ok(list)
-            if list
-                .iter()
-                .any(|d| d.direction == audio::AudioDirection::Output) =>
+    if list
+        .iter()
+        .any(|d| d.direction == audio::AudioDirection::Output)
+    {
+        for device in list
+            .into_iter()
+            .filter(|d| d.direction == audio::AudioDirection::Output)
         {
-            for device in list
-                .into_iter()
-                .filter(|d| d.direction == audio::AudioDirection::Output)
-            {
-                let item = CheckMenuItem::with_id(
-                    app,
-                    format!("audio:{}", device.id),
-                    device.name,
-                    true,
-                    device.is_default,
-                    None::<&str>,
-                )?;
-                devices.append(&item)?;
-            }
+            let item = CheckMenuItem::with_id(
+                app,
+                format!("audio:{}", device.id),
+                device.name,
+                true,
+                device.is_default,
+                None::<&str>,
+            )?;
+            devices.append(&item)?;
         }
-        _ => {
-            let empty =
-                MenuItem::with_id(app, "audio:none", "未找到输出设备", false, None::<&str>)?;
-            devices.append(&empty)?;
-        }
+    } else {
+        let empty = MenuItem::with_id(app, "audio:none", "未找到输出设备", false, None::<&str>)?;
+        devices.append(&empty)?;
     }
-    Menu::with_items(app, &[&show, &devices, &separator, &autostart, &quit])
+    // Reuse the same check item across audio menu refreshes.
+    let dnd = app.state::<DndItem<R>>();
+    Menu::with_items(
+        app,
+        &[&show, &devices, &dnd.0, &separator, &autostart, &quit],
+    )
 }
 
 /// Rebuilds the tray menu when the device list or default device changes.
 fn spawn_tray_audio_refresh<R: tauri::Runtime + 'static>(app: tauri::AppHandle<R>) {
     std::thread::spawn(move || {
-        let mut signature: Vec<(String, String, bool)> = Vec::new();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            let Ok(devices) = audio::list() else {
+        let mut previous = None;
+        while background::sleep(std::time::Duration::from_secs(5)) {
+            let Ok(mut devices) = audio::list() else {
                 continue;
             };
-            let next: Vec<(String, String, bool)> = devices
-                .into_iter()
-                .filter(|device| device.direction == audio::AudioDirection::Output)
-                .map(|device| (device.id, device.name, device.is_default))
-                .collect();
-            if next == signature {
+            devices.retain(|device| device.direction == audio::AudioDirection::Output);
+            if previous.as_ref() == Some(&devices) {
                 continue;
             }
-            signature = next;
-            let Ok(menu) = build_tray_menu(&app) else {
+            let Ok(menu) = tray_menu_with_devices(&app, devices.clone()) else {
                 continue;
             };
-            if let Some(tray) = app.tray_by_id("app-tray") {
-                let _ = tray.set_menu(Some(menu));
+            if let Some(tray) = app.tray_by_id("app-tray")
+                && tray.set_menu(Some(menu)).is_ok()
+            {
+                previous = Some(devices);
             }
         }
     });
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
+fn quit_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_window(&window, &["main", "island"])?;
     app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -729,6 +786,9 @@ static ISLAND_AUTO_SCALE: std::sync::Mutex<f64> = std::sync::Mutex::new(1.0);
 /// Whether the island panel is currently expanded; the collapsed native
 /// hit-region is only refreshed while it is not.
 static ISLAND_EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static ISLAND_PASSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PASSIVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the capsule should step aside while a fullscreen app owns the
 /// screen. Flipped by the settings window; the watcher thread reads it.
@@ -998,37 +1058,34 @@ fn schedule_position_save(app: &tauri::AppHandle) {
     }
     let handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        // Stay attached while the drag continues: the loop re-checks every
-        // 400 ms so the release is never missed by a one-shot wake-up.
-        loop {
-            POSITION_SAVER_RUNNING.store(false, Ordering::SeqCst);
-            let Some(window) = handle.get_webview_window("island") else {
-                return;
-            };
-            let Ok(position) = window.outer_position() else {
-                return;
-            };
-            let storage = handle.state::<storage::Storage>();
-            // The quiet window doubles as the drag-end detector: while the OS
-            // drag loop is still moving the window its events keep arriving,
-            // and a programmatic snap would fight the cursor.
-            let still_dragging =
-                now_millis().saturating_sub(LAST_ISLAND_MOVE.load(Ordering::SeqCst)) < 400;
-            if !still_dragging
-                && let Some((snap_x, snap_y)) = top_snap_position(&window, position, true)
+        let mut delay = 600;
+        while background::sleep(std::time::Duration::from_millis(delay)) {
+            delay = 400;
+            let last = LAST_ISLAND_MOVE.load(Ordering::SeqCst);
+            if now_millis().saturating_sub(last) < 400 {
+                continue;
+            }
+            if let Some(window) = handle.get_webview_window("island")
+                && let Ok(position) = window.outer_position()
             {
-                let _ = storage::save_island_position(storage.inner(), snap_x, snap_y);
+                if last != LAST_ISLAND_MOVE.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let (x, y) =
+                    top_snap_position(&window, position, true).unwrap_or((position.x, position.y));
+                let _ =
+                    storage::save_island_position(handle.state::<storage::Storage>().inner(), x, y);
+            }
+            // Release ownership only at exit. A move arriving before release
+            // was coalesced, while a later one may already own a new worker.
+            POSITION_SAVER_RUNNING.store(false, Ordering::SeqCst);
+            if last == LAST_ISLAND_MOVE.load(Ordering::SeqCst)
+                || POSITION_SAVER_RUNNING.swap(true, Ordering::SeqCst)
+            {
                 return;
             }
-            let _ = storage::save_island_position(storage.inner(), position.x, position.y);
-            if !still_dragging {
-                return;
-            }
-            // Still dragging: keep following until the release, holding the
-            // running flag so concurrent schedule calls stay collapsed.
-            std::thread::sleep(std::time::Duration::from_millis(400));
         }
+        POSITION_SAVER_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -1050,8 +1107,6 @@ fn apps_use_light_theme() -> Option<bool> {
     .encode_utf16()
     .collect();
     subkey.push(0);
-    let mut value: Vec<u16> = "AppsUseLightTheme".encode_utf16().collect();
-    value.push(0);
     let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
     let mut data: u32 = 1;
     let mut size = std::mem::size_of::<u32>() as u32;
@@ -1113,36 +1168,145 @@ fn set_window_theme(window: tauri::WebviewWindow, theme: String) -> Result<(), S
     window.set_theme(tauri_theme).map_err(|e| e.to_string())
 }
 
-/// Puts the island back above the primary monitor's centre (settings window only).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorInfo {
+    id: String,
+    name: String,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_primary: bool,
+}
+
+fn monitor_id(monitor: &tauri::Monitor) -> String {
+    let pos = monitor.position();
+    let size = monitor.size();
+    let name: String = monitor
+        .name()
+        .map(String::as_str)
+        .unwrap_or_default()
+        .chars()
+        .take(72)
+        .collect();
+    format!("{name}@{},{}:{}x{}", pos.x, pos.y, size.width, size.height)
+}
+
+#[tauri::command]
+fn list_monitors(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<MonitorInfo>, String> {
+    require_window(&window, &["main", "island"])?;
+    let primary = app
+        .primary_monitor()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(monitor_id);
+    Ok(app
+        .available_monitors()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|m| {
+            let id = monitor_id(m);
+            MonitorInfo {
+                is_primary: primary.as_ref() == Some(&id),
+                id,
+                name: m.name().cloned().unwrap_or_else(|| "显示器".into()),
+                width: m.size().width,
+                height: m.size().height,
+                scale_factor: m.scale_factor(),
+            }
+        })
+        .collect())
+}
+
+fn selected_monitor(
+    app: &tauri::AppHandle,
+    id: Option<&str>,
+) -> tauri::Result<Option<tauri::Monitor>> {
+    if let Some(id) = id
+        && let Some(m) = app
+            .available_monitors()?
+            .into_iter()
+            .find(|m| monitor_id(m) == id)
+    {
+        return Ok(Some(m));
+    }
+    app.primary_monitor()
+}
+
+fn center_on_monitor(
+    window: &tauri::WebviewWindow,
+    monitor: &tauri::Monitor,
+    user: f64,
+) -> Result<(), String> {
+    let screen = monitor.size();
+    let origin = monitor.position();
+    let dpi = monitor.scale_factor();
+    let auto = island_visual_scale(screen.width as f64 / dpi);
+    let x = origin.x + (screen.width as i32 - (440.0 * dpi * auto * user).round() as i32) / 2;
+    let y = origin.y + (8.0 * dpi).round() as i32;
+    // Move first so WebView2 and the native region use the destination DPI.
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    apply_island_window_scale(window, auto * user)?;
+    *ISLAND_AUTO_SCALE.lock().unwrap_or_else(|e| e.into_inner()) = auto;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn dock_island(app: &tauri::AppHandle, id: Option<&str>) -> Result<(), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let window = app.get_webview_window("island").ok_or("灵动岛未就绪")?;
+    let storage = app.state::<storage::Storage>();
+    // Taskbar mode only supports the primary bottom taskbar. The chosen
+    // display takes effect when leaving that mode.
+    let taskbar = TASKBAR_MODE.load(SeqCst);
+    let monitor = selected_monitor(app, if taskbar { None } else { id })
+        .map_err(|e| e.to_string())?
+        .ok_or("未找到显示器")?;
+    center_on_monitor(&window, &monitor, storage::load_island_user_scale(&storage))?;
+    if taskbar {
+        set_taskbar_mode(window.clone(), true, None)?;
+    } else {
+        let position = window.outer_position().map_err(|e| e.to_string())?;
+        let _ = top_snap_position(&window, position, false);
+    }
+    set_island_expanded(
+        window.clone(),
+        ISLAND_EXPANDED.load(SeqCst),
+        ISLAND_PASSIVE.load(SeqCst),
+    )?;
+    let position = window.outer_position().map_err(|e| e.to_string())?;
+    storage::save_island_position(&storage, position.x, position.y)
+}
+
+#[tauri::command]
+fn set_island_monitor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    monitor_id: Option<String>,
+) -> Result<(), String> {
+    require_window(&window, &["main", "island"])?;
+    dock_island(&app, monitor_id.as_deref())
+}
+
 #[tauri::command]
 fn reset_island_position(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     storage: tauri::State<'_, storage::Storage>,
+    monitor_id: Option<String>,
 ) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("当前窗口不支持该操作".into());
-    }
-    storage::clear_island_position(storage.inner())?;
-    let island = app
-        .get_webview_window("island")
-        .ok_or_else(|| "灵动岛未就绪".to_string())?;
-    if let Some(monitor) = island.primary_monitor().map_err(|e| e.to_string())? {
-        let size = island.outer_size().map_err(|e| e.to_string())?;
-        let screen = monitor.size();
-        let origin = monitor.position();
-        let x = origin.x + (screen.width as i32 - size.width as i32) / 2;
-        let y = origin.y + (8.0 * monitor.scale_factor()).round() as i32;
-        island
-            .set_position(PhysicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        // The default spot sits inside the snap zone; honour the enabled
-        // snap so reset matches what the next launch will restore.
-        if let Ok(position) = island.outer_position() {
-            let _ = top_snap_position(&island, position, false);
-        }
-    }
-    Ok(())
+    require_window(&window, &["main"])?;
+    // A settings change may still be waiting for its debounce. An explicit
+    // empty ID selects the primary display, absence uses the saved target.
+    let id = monitor_id.or_else(|| storage::target_monitor(&storage));
+    dock_island(&app, id.as_deref())
 }
 
 /// Runtime layout mode; the saved preference is owned by appearance settings.
@@ -1253,7 +1417,11 @@ fn taskbar_window_y(top: i32, bottom: i32, window_height: u32, scale: f64) -> i3
 }
 
 #[tauri::command]
-fn set_taskbar_mode(window: tauri::WebviewWindow, enabled: bool) -> Result<(), String> {
+fn set_taskbar_mode(
+    window: tauri::WebviewWindow,
+    enabled: bool,
+    monitor_id: Option<String>,
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     if window.label() != "island" {
         return Err("当前窗口不支持该操作".into());
@@ -1277,25 +1445,19 @@ fn set_taskbar_mode(window: tauri::WebviewWindow, enabled: bool) -> Result<(), S
             .map_err(|e| e.to_string())?;
         raise_island(&window)?;
         TASKBAR_MODE.store(true, Ordering::SeqCst);
+        background::changed();
         return Ok(());
     }
     #[cfg(not(target_os = "windows"))]
     if enabled {
         return Err("仅支持 Windows 底部任务栏".into());
     }
-    if TASKBAR_MODE.swap(false, Ordering::SeqCst)
-        && let Some(monitor) = window.primary_monitor().map_err(|e| e.to_string())?
-    {
-        let size = window.outer_size().map_err(|e| e.to_string())?;
-        let x = monitor.position().x + (monitor.size().width as i32 - size.width as i32) / 2;
-        let y = monitor.position().y + (8.0 * monitor.scale_factor()).round() as i32;
-        window
-            .set_position(PhysicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        // Back on the default spot, which sits inside the snap zone.
-        if let Ok(position) = window.outer_position() {
-            let _ = top_snap_position(&window, position, false);
-        }
+    let was_enabled = TASKBAR_MODE.swap(false, Ordering::SeqCst);
+    background::changed();
+    if was_enabled {
+        let app = window.app_handle();
+        let id = monitor_id.or_else(|| storage::target_monitor(&app.state::<storage::Storage>()));
+        dock_island(app, id.as_deref())?;
     }
     Ok(())
 }
@@ -1311,6 +1473,25 @@ fn start_island_drag(window: tauri::WebviewWindow) -> Result<(), String> {
     // capsule for the duration of the drag.
     keep_island_borderless(&window);
     window.start_dragging().map_err(|e| e.to_string())
+}
+
+/// Serialize region and visibility changes with the fullscreen transition.
+/// Wry executes the closure inline when called from the window thread.
+/// No state lock is held while waiting for the window or calling GDI.
+fn on_window_thread(
+    window: tauri::WebviewWindow,
+    action: impl FnOnce(tauri::WebviewWindow) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    window
+        .app_handle()
+        .clone()
+        .run_on_main_thread(move || {
+            let _ = tx.send(action(window));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "窗口操作超时".to_string())?
 }
 
 /// Keeps the native hit region on the rendered panel. The transparent parts
@@ -1339,7 +1520,7 @@ fn set_island_panel_bounds(
         return Err("invalid panel bounds".into());
     }
     #[cfg(target_os = "windows")]
-    {
+    return on_window_thread(window, move |window| {
         use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
         let scale = window.scale_factor().map_err(|e| e.to_string())? * island_scale();
@@ -1360,7 +1541,7 @@ fn set_island_panel_bounds(
         if right <= left || bottom <= top {
             return Ok(());
         }
-        let mut current = ISLAND_HIT_RECT
+        let current = ISLAND_HIT_RECT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let next = if settled {
@@ -1380,6 +1561,13 @@ fn set_island_panel_bounds(
         } else {
             (left, top, right, bottom)
         };
+        drop(current);
+        // Keep receiving layout updates while invisible, but leave the native
+        // region empty until the fullscreen transition restores this rectangle.
+        if ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst) {
+            *ISLAND_HIT_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+            return Ok(());
+        }
         let region = unsafe { CreateRectRgn(next.0, next.1, next.2, next.3) };
         if region.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
@@ -1391,9 +1579,9 @@ fn set_island_panel_bounds(
             }
             return Err(std::io::Error::last_os_error().to_string());
         }
-        *current = Some(next);
+        *ISLAND_HIT_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
         Ok(())
-    }
+    });
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (x, y, width, height, settled, peek);
@@ -1408,17 +1596,22 @@ fn set_island_panel_bounds(
 /// code) clickable again. A quick sweep across the panel keeps passing
 /// through so the app underneath never loses a click.
 #[cfg(target_os = "windows")]
-fn spawn_passive_hover_watch(window: tauri::WebviewWindow) {
+fn spawn_passive_hover_watch(window: tauri::WebviewWindow, generation: u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let current =
+        move || PASSIVE_GENERATION.load(SeqCst) == generation && ISLAND_PASSIVE.load(SeqCst);
     std::thread::spawn(move || {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
         let mut dwell = 0u32;
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if !ISLAND_EXPANDED.load(std::sync::atomic::Ordering::SeqCst) {
-                // Collapsed, or re-expanded interactively: the command paths
-                // own the pass-through flag again.
-                return;
+        while background::wait_until(|| !current() || !ISLAND_HIDDEN_BY_FS.load(SeqCst))
+            && current()
+        {
+            if !background::sleep_while(std::time::Duration::from_millis(100), || {
+                current() && !ISLAND_HIDDEN_BY_FS.load(SeqCst)
+            }) {
+                dwell = 0;
+                continue;
             }
             let rect = *ISLAND_HIT_RECT
                 .lock()
@@ -1444,9 +1637,17 @@ fn spawn_passive_hover_watch(window: tauri::WebviewWindow) {
             }
             // Roughly 400ms of deliberate hovering; sweeps never reach this.
             if dwell >= 4 {
-                let _ = window.set_ignore_cursor_events(false);
-                keep_island_borderless(&window);
-                return;
+                let _ = on_window_thread(window.clone(), move |target| {
+                    if current() && !ISLAND_HIDDEN_BY_FS.load(SeqCst) {
+                        target
+                            .set_ignore_cursor_events(false)
+                            .map_err(|e| e.to_string())?;
+                        ISLAND_PASSIVE.store(false, SeqCst);
+                        keep_island_borderless(&target);
+                    }
+                    Ok(())
+                });
+                dwell = 0;
             }
         }
     });
@@ -1489,11 +1690,7 @@ fn foreground_covers_island_monitor(window: &tauri::WebviewWindow) -> bool {
 /// Applies the wanted visibility for the current fullscreen state and tells
 /// the island webview, so reminder auto-expansions can hold off.
 #[cfg(target_os = "windows")]
-fn apply_fullscreen_visibility(
-    window: &tauri::WebviewWindow,
-    hidden_by_fs: bool,
-    fullscreen: bool,
-) {
+fn apply_fullscreen_visibility(window: &tauri::WebviewWindow, hidden_by_fs: bool) {
     FULLSCREEN_VISIBILITY_DIRTY.store(true, std::sync::atomic::Ordering::SeqCst);
     // Hide through the layered alpha instead of ShowWindow: tearing the
     // window down with hide()/show() makes WebView2 rebuild its transparent
@@ -1510,7 +1707,10 @@ fn apply_fullscreen_visibility(
         }
         if set_island_alpha_hidden(&target, desired) {
             ISLAND_HIDDEN_BY_FS.store(desired, std::sync::atomic::Ordering::SeqCst);
-            FULLSCREEN_VISIBILITY_DIRTY.store(false, std::sync::atomic::Ordering::SeqCst);
+            let synced = mascot_peek::sync_visibility(target.app_handle()).is_ok();
+            FULLSCREEN_VISIBILITY_DIRTY.store(!synced, std::sync::atomic::Ordering::SeqCst);
+            background::changed();
+            let _ = target.emit_to("island", "fullscreen-changed", desired);
             if !desired {
                 // Exclusive-fullscreen games often leave the island under
                 // other topmost windows even after the alpha is restored.
@@ -1518,12 +1718,6 @@ fn apply_fullscreen_visibility(
             }
         }
     });
-    let _ = tauri::Emitter::emit_to(
-        window.app_handle(),
-        "island",
-        "fullscreen-changed",
-        fullscreen,
-    );
 }
 
 #[cfg(target_os = "windows")]
@@ -1569,13 +1763,7 @@ fn set_island_alpha_hidden(window: &tauri::WebviewWindow, hidden: bool) -> bool 
         // leave the emptied (0,0,0,0) region in place — that paints nothing
         // even at full opacity. Fall back to a cleared region (startup
         // state) so the capsule stays visible until the next bounds report.
-        // A background bounds update can hold this lock while SetWindowRgn
-        // waits for the window thread. Never block that thread on the lock.
-        let stored = match ISLAND_HIT_RECT.try_lock() {
-            Ok(rect) => *rect,
-            Err(std::sync::TryLockError::WouldBlock) => return false,
-            Err(std::sync::TryLockError::Poisoned(error)) => *error.into_inner(),
-        };
+        let stored = *ISLAND_HIT_RECT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((left, top, right, bottom)) = stored {
             // Gaming can change resolution/DPI; a stale rect outside the
             // current window would clip the capsule to nothing.
@@ -1620,7 +1808,7 @@ fn taskbar_needs_repair(window: &tauri::WebviewWindow) -> bool {
     let Ok(island) = window.hwnd() else {
         return false;
     };
-    let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+
     unsafe {
         if IsWindowVisible(island.0) == 0 {
             return false;
@@ -1628,7 +1816,10 @@ fn taskbar_needs_repair(window: &tauri::WebviewWindow) -> bool {
         if GetWindowLongPtrW(island.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
             return true;
         }
-        let taskbar = FindWindowW(class.as_ptr(), std::ptr::null());
+        let taskbar = FindWindowW(
+            windows::core::w!("Shell_TrayWnd").as_ptr(),
+            std::ptr::null(),
+        );
         if taskbar.is_null() || IsWindowVisible(taskbar) == 0 {
             return false;
         }
@@ -1650,8 +1841,11 @@ fn taskbar_needs_repair(window: &tauri::WebviewWindow) -> bool {
 #[cfg(target_os = "windows")]
 fn spawn_taskbar_order_watch(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        let enabled = || TASKBAR_MODE.load(std::sync::atomic::Ordering::SeqCst);
+        while background::wait_until(enabled) {
+            if !background::sleep_while(std::time::Duration::from_millis(250), enabled) {
+                continue;
+            }
             if !TASKBAR_MODE.load(std::sync::atomic::Ordering::SeqCst)
                 || ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst)
                 || (FULLSCREEN_AVOID.load(std::sync::atomic::Ordering::SeqCst)
@@ -1666,7 +1860,11 @@ fn spawn_taskbar_order_watch(app: tauri::AppHandle) {
                 && !(FULLSCREEN_AVOID.load(std::sync::atomic::Ordering::SeqCst)
                     && foreground_covers_island_monitor(&window))
             {
-                let _ = raise_island(&window);
+                let _ = app.run_on_main_thread(move || {
+                    if enabled() {
+                        let _ = raise_island(&window);
+                    }
+                });
             }
         }
     });
@@ -1678,20 +1876,28 @@ fn spawn_taskbar_order_watch(app: tauri::AppHandle) {
 #[cfg(target_os = "windows")]
 fn spawn_fullscreen_watch(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
+        use std::sync::atomic::Ordering::SeqCst;
+        let enabled = || {
+            FULLSCREEN_AVOID.load(SeqCst)
+                || ISLAND_HIDDEN_BY_FS.load(SeqCst)
+                || FULLSCREEN_VISIBILITY_DIRTY.load(SeqCst)
+        };
+        while background::wait_until(enabled) {
+            if !background::sleep_while(std::time::Duration::from_millis(1500), enabled) {
+                continue;
+            }
             let Some(window) = app.get_webview_window("island") else {
                 continue;
             };
-            let fullscreen = foreground_covers_island_monitor(&window);
-            let avoid = FULLSCREEN_AVOID.load(std::sync::atomic::Ordering::SeqCst);
+            let avoid = FULLSCREEN_AVOID.load(SeqCst);
+            let fullscreen = avoid && foreground_covers_island_monitor(&window);
             let previous = FULLSCREEN_ACTIVE.swap(fullscreen, std::sync::atomic::Ordering::SeqCst);
             let desired = avoid && fullscreen;
             if previous != fullscreen
                 || desired != ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst)
                 || FULLSCREEN_VISIBILITY_DIRTY.load(std::sync::atomic::Ordering::SeqCst)
             {
-                apply_fullscreen_visibility(&window, desired, fullscreen && avoid);
+                apply_fullscreen_visibility(&window, desired);
             }
         }
     });
@@ -1704,10 +1910,14 @@ fn set_fullscreen_avoid(window: tauri::WebviewWindow, enabled: bool) -> Result<(
         return Err("invalid window".into());
     }
     FULLSCREEN_AVOID.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    if !enabled {
+        FULLSCREEN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    background::changed();
     let hidden = ISLAND_HIDDEN_BY_FS.load(std::sync::atomic::Ordering::SeqCst);
     let desired = enabled && FULLSCREEN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
-    if desired != hidden {
-        apply_fullscreen_visibility(&window, desired, desired);
+    if desired != hidden || FULLSCREEN_VISIBILITY_DIRTY.load(std::sync::atomic::Ordering::SeqCst) {
+        apply_fullscreen_visibility(&window, desired);
     }
     Ok(())
 }
@@ -1721,7 +1931,21 @@ fn set_island_expanded(
     if window.label() != "island" {
         return Err("invalid window".into());
     }
-    ISLAND_EXPANDED.store(expanded, std::sync::atomic::Ordering::SeqCst);
+    on_window_thread(window, move |window| {
+        apply_expansion(window, expanded, passive)
+    })
+}
+
+fn apply_expansion(
+    window: tauri::WebviewWindow,
+    expanded: bool,
+    passive: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    ISLAND_EXPANDED.store(expanded, SeqCst);
+    let generation = PASSIVE_GENERATION.fetch_add(1, SeqCst).wrapping_add(1);
+    ISLAND_PASSIVE.store(expanded && passive, SeqCst);
+    background::changed();
     // A reminder-triggered expansion is only a hint: the panel stays visible
     // but clicks pass through, so the pointer keeps working in whatever is
     // underneath and no focus or activation ever moves. Any collapse or
@@ -1731,6 +1955,18 @@ fn set_island_expanded(
         .map_err(|e| e.to_string())?;
     // Pass-through rebuilds the native styles, caption included.
     keep_island_borderless(&window);
+    #[cfg(target_os = "windows")]
+    if ISLAND_HIDDEN_BY_FS.load(SeqCst) {
+        // Updating click-through may rebuild the layered style. Keep both
+        // alpha and the region empty; a passive hint can resume on restore.
+        if !set_island_alpha_hidden(&window, true) {
+            FULLSCREEN_VISIBILITY_DIRTY.store(true, SeqCst);
+        }
+        if passive && expanded {
+            spawn_passive_hover_watch(window, generation);
+        }
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     if passive && expanded {
         // The pass-through style includes WS_EX_LAYERED, and a layered window
@@ -1743,7 +1979,7 @@ fn set_island_expanded(
                 return Err(std::io::Error::last_os_error().to_string());
             }
         }
-        spawn_passive_hover_watch(window.clone());
+        spawn_passive_hover_watch(window.clone(), generation);
     }
     #[cfg(target_os = "windows")]
     {
@@ -1891,6 +2127,13 @@ pub fn run() {
             set_island_snap_top,
             set_taskbar_mode,
             reset_island_position,
+            list_monitors,
+            set_island_monitor,
+            get_dnd_mode,
+            updater::check_app_update,
+            updater::download_and_install_update,
+            updater::open_release_page,
+            set_dnd_mode,
             set_window_theme,
             get_system_theme,
             get_audio_devices,
@@ -1902,10 +2145,13 @@ pub fn run() {
             lyrics::get_lyrics,
             ai_quota::list_ai_accounts,
             ai_quota::add_ai_account,
+            ai_quota::update_ai_account,
             ai_quota::remove_ai_account,
             ai_quota::pin_ai_account,
             ai_quota::query_ai_quota,
             system_status::get_system_status,
+            system_status::toggle_microphone_mute,
+            system_status::adjust_system_volume,
             system_status::get_device_status,
             storage::load_appearance,
             storage::save_appearance,
@@ -1930,11 +2176,17 @@ pub fn run() {
             storage::load_timer,
             storage::save_timer,
             storage::get_data_directory,
+            storage::bundle::open_data_directory,
+            storage::bundle::export_settings_bundle,
+            storage::bundle::import_settings_bundle,
+            storage::bundle::export_diagnostics,
             storage::set_data_directory,
             storage::use_existing_data_directory,
             mail::list_mail_accounts,
             mail::get_mail_monitor_status,
             mail::add_mail_account,
+            mail::update_mail_account,
+            mail::test_mail_account,
             mail::remove_mail_account,
             mail::poll_mail,
             mail::copy_mail_code
@@ -1946,6 +2198,19 @@ pub fn run() {
             }
             app.manage(storage::initialize(app.handle()).map_err(std::io::Error::other)?);
             app.manage(mail::MailMonitor::default());
+            let dnd = storage::saved_appearance(&app.state::<storage::Storage>())
+                .filter(|v| v["version"] == 33)
+                .and_then(|v| v["dndEnabled"].as_bool())
+                .unwrap_or(false);
+            DND_ENABLED.store(dnd, std::sync::atomic::Ordering::SeqCst);
+            app.manage(DndItem(CheckMenuItem::with_id(
+                app,
+                "dnd",
+                "免打扰模式",
+                true,
+                dnd,
+                None::<&str>,
+            )?));
             // Fullscreen avoidance: hide the capsule while a fullscreen app
             // owns the screen (guarded by the settings switch).
             #[cfg(target_os = "windows")]
@@ -1980,7 +2245,9 @@ pub fn run() {
                 if app.get_webview_window("main").is_some() {
                     let handle = app.handle().clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        if !background::sleep(std::time::Duration::from_millis(1200)) {
+                            return;
+                        }
                         if let Some(window) = handle.get_webview_window("main")
                             && !window.is_visible().unwrap_or(false)
                         {
@@ -1993,7 +2260,9 @@ pub fn run() {
                 // bundle), fall back to showing it so the app is not
                 // invisible on a normal launch.
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if !background::sleep(std::time::Duration::from_secs(5)) {
+                        return;
+                    }
                     if !window.is_visible().unwrap_or(true) {
                         let _ = window.show();
                     }
@@ -2004,39 +2273,40 @@ pub fn run() {
                 // Scale the island for the monitor it will sit on before the
                 // position is restored, so saved coordinates match the final
                 // window size. The layout viewport stays 440×320 CSS px.
-                let monitor = window.current_monitor()?.or(window.primary_monitor()?);
-                let auto = monitor
+                let appearance = storage::saved_appearance(&storage);
+                let taskbar = appearance
                     .as_ref()
-                    .map(|m| island_visual_scale(m.size().width as f64 / m.scale_factor()))
-                    .unwrap_or(1.0);
-                *ISLAND_AUTO_SCALE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = auto;
-                let user = storage::load_island_user_scale(storage.inner());
-                apply_island_window_scale(&window, auto * user)?;
-                let saved = storage::load_island_position(storage.inner());
-                let size = window.outer_size()?;
-                let restored = match saved {
-                    Some((x, y))
-                        if is_visible_on_any_monitor(
+                    .and_then(|a| a["taskbarMode"].as_bool())
+                    .unwrap_or(false);
+                let target = appearance
+                    .as_ref()
+                    .filter(|v| v["version"] == 33)
+                    .and_then(|v| v["targetMonitorId"].as_str())
+                    .filter(|_| !taskbar);
+                let monitor = selected_monitor(app.handle(), target)?;
+                let user = storage::load_island_user_scale(&storage);
+                let saved = storage::load_island_position(&storage);
+                if let Some(monitor) = monitor {
+                    center_on_monitor(&window, &monitor, user)?;
+                    let size = window.outer_size()?;
+                    if let Some((x, y)) = saved
+                        && is_visible_on_any_monitor(
                             app.handle(),
                             x,
                             y,
                             size.width as i32,
                             size.height as i32,
-                        ) =>
+                        )
+                        && (target.is_none()
+                            || app
+                                .monitor_from_point(
+                                    (x + size.width as i32 / 2) as f64,
+                                    (y + size.height as i32 / 2) as f64,
+                                )?
+                                .is_some_and(|m| monitor_id(&m) == monitor_id(&monitor)))
                     {
                         window.set_position(PhysicalPosition::new(x, y))?;
-                        true
                     }
-                    _ => false,
-                };
-                if !restored && let Some(monitor) = window.primary_monitor()? {
-                    let screen = monitor.size();
-                    let origin = monitor.position();
-                    let x = origin.x + (screen.width as i32 - size.width as i32) / 2;
-                    let y = origin.y + (8.0 * monitor.scale_factor()).round() as i32;
-                    window.set_position(PhysicalPosition::new(x, y))?;
                 }
                 window.show()?;
                 #[cfg(target_os = "windows")]
@@ -2063,6 +2333,10 @@ pub fn run() {
                                 let _ = window.set_focus();
                                 set_settings_memory_target(&window, false);
                             }
+                        }
+                        "dnd" => {
+                            let enabled = !DND_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
+                            let _ = sync_dnd(app, enabled);
                         }
                         "autostart" => {
                             use tauri_plugin_autostart::ManagerExt;
@@ -2145,8 +2419,20 @@ pub fn run() {
                 schedule_position_save(window.app_handle());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run Dynamic Island");
+        .build(tauri::generate_context!())
+        .expect("failed to build Dynamic Island")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                background::shutdown();
+                let _ = notifications::set_forwarding(app.clone(), false);
+                hotkeys::shutdown();
+                if let Some(storage) = app.try_state::<storage::Storage>()
+                    && storage::shutdown(&storage).is_err()
+                {
+                    eprintln!("SQLite checkpoint failed during shutdown");
+                }
+            }
+        });
 }
 
 #[cfg(test)]

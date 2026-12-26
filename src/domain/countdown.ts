@@ -1,13 +1,14 @@
+import { getLanguage, t, type Language } from "../services/i18n";
 import {
   remainingMilliseconds,
   type TimerMode,
   type TimerState,
 } from "./timer";
 
-export const COUNTDOWN_VERSION = 1;
+export const COUNTDOWN_VERSION = 2;
 export const MAX_COUNTDOWNS = 8;
 
-export type CountdownKind = "target" | "duration";
+export type CountdownKind = "target" | "duration" | "date";
 
 export type CountdownItem = {
   id: string;
@@ -17,10 +18,12 @@ export type CountdownItem = {
   targetTime: string | null;
   /** Whole seconds for duration countdowns. */
   durationSeconds: number | null;
+  /** Local YYYY-MM-DD for calendar countdowns. */
+  targetDate: string | null;
 };
 
 export type CountdownSettings = {
-  version: 1;
+  version: typeof COUNTDOWN_VERSION;
   items: CountdownItem[];
   islandId: string | null;
 };
@@ -33,13 +36,47 @@ export const defaultCountdowns: CountdownSettings = {
 
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 const MAX_SECONDS = 999 * 60 + 59;
+const DAY_MS = 86_400_000;
+
+/** Round-trip the ISO date so auto-normalized dates like April 31 are rejected. */
+function calendarDay(value: string): number {
+  if (/^\d{4}-\d\d-\d\d$/.test(value) && !value.startsWith("0000")) {
+    const date = new Date(value + "T00:00:00Z");
+    if (
+      Number.isFinite(date.getTime()) &&
+      date.toISOString().slice(0, 10) === value
+    )
+      return date.getTime() / DAY_MS;
+  }
+  throw new Error("倒计时日期无效");
+}
+
+/** Compare local calendar dates on a uniform timeline, even across DST. */
+export function dateRemainingDays(targetDate: string, now: number): number {
+  const local = new Date(now);
+  const today = new Date(0);
+  today.setUTCFullYear(local.getFullYear(), local.getMonth(), local.getDate());
+  return calendarDay(targetDate) - today.getTime() / DAY_MS;
+}
+
+export function formatDateCountdown(
+  days: number,
+  language: Language = getLanguage(),
+): string {
+  if (days < 0) return t("已过", language);
+  if (days === 0) return t("今天", language);
+  return language === "en-US" ? `${days}d` : `${days}天`;
+}
 
 export function parseCountdowns(value: unknown): CountdownSettings {
   if (typeof value !== "object" || value === null) {
     throw new Error("倒计时设置无效");
   }
   const record = value as Record<string, unknown>;
-  if (record.version !== COUNTDOWN_VERSION || !Array.isArray(record.items)) {
+  if (
+    (record.version !== 1 && record.version !== COUNTDOWN_VERSION) ||
+    !Array.isArray(record.items)
+  ) {
     throw new Error("倒计时设置版本无效");
   }
   if (record.items.length > MAX_COUNTDOWNS) {
@@ -54,10 +91,24 @@ export function parseCountdowns(value: unknown): CountdownSettings {
     const entry = raw as Record<string, unknown>;
     const id = typeof entry.id === "string" ? entry.id.trim() : "";
     const label = typeof entry.label === "string" ? entry.label.trim() : "";
-    if (!id || ids.has(id) || !label || label.length > 24) {
+    if (
+      !id ||
+      id !== entry.id ||
+      new TextEncoder().encode(id).length > 64 ||
+      ids.has(id) ||
+      !label ||
+      [...label].length > 24
+    ) {
       throw new Error("倒计时名称或标识无效");
     }
     ids.add(id);
+    if (
+      record.version === 2 &&
+      ((entry.kind !== "date" && entry.targetDate !== null) ||
+        (entry.kind !== "target" && entry.targetTime !== null) ||
+        (entry.kind !== "duration" && entry.durationSeconds !== null))
+    )
+      throw new Error("倒计时项目无效");
     if (entry.kind === "target") {
       if (
         typeof entry.targetTime !== "string" ||
@@ -71,6 +122,7 @@ export function parseCountdowns(value: unknown): CountdownSettings {
         kind: "target",
         targetTime: entry.targetTime,
         durationSeconds: null,
+        targetDate: null,
       });
     } else if (entry.kind === "duration") {
       const seconds = entry.durationSeconds;
@@ -88,12 +140,28 @@ export function parseCountdowns(value: unknown): CountdownSettings {
         kind: "duration",
         targetTime: null,
         durationSeconds: seconds,
+        targetDate: null,
+      });
+    } else if (entry.kind === "date" && record.version === 2) {
+      if (typeof entry.targetDate !== "string")
+        throw new Error("倒计时日期无效");
+      calendarDay(entry.targetDate);
+      items.push({
+        id,
+        label,
+        kind: "date",
+        targetDate: entry.targetDate,
+        targetTime: null,
+        durationSeconds: null,
       });
     } else {
       throw new Error("倒计时类型无效");
     }
   }
-  const islandId = record.islandId;
+  const islandId =
+    record.version === 1 && record.islandId === undefined
+      ? null
+      : record.islandId;
   if (
     islandId !== null &&
     (typeof islandId !== "string" || !ids.has(islandId))
@@ -147,6 +215,7 @@ export type IdleCountdownView = {
   label: string;
   remainingMs: number;
   reached: boolean;
+  daysLeft?: number;
 } | null;
 
 /**
@@ -162,6 +231,17 @@ export function idleCountdownView(
   now: number,
 ): IdleCountdownView {
   if (!item) return null;
+  if (item.kind === "date") {
+    if (!item.targetDate) return null;
+    const daysLeft = dateRemainingDays(item.targetDate, now);
+    const midnight = new Date(item.targetDate + "T00:00:00").getTime();
+    return {
+      label: item.label,
+      daysLeft,
+      remainingMs: Math.max(0, midnight - now),
+      reached: daysLeft <= 0,
+    };
+  }
   if (item.kind === "target") {
     const remainingMs = targetRemainingMilliseconds(item, now);
     return {

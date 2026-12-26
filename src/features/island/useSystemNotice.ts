@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { t } from "../../services/i18n";
 import {
   deviceChanges,
+  isAppNotificationBlocked,
+  isStatusNoticeAllowed,
   systemChanges,
   notificationSource,
   shouldShowNotificationFlash,
@@ -19,6 +21,7 @@ import {
 import type {
   NotificationSourceId,
   NotificationSourceSettings,
+  StatusNoticeFilters,
 } from "../../domain/settings";
 
 export type DeviceSnapshot = {
@@ -50,9 +53,15 @@ function emptyArrival(): ArrivalMap {
 export function useSystemNotice({
   notificationSeconds,
   sources,
+  statusFilters,
+  blockedApps,
+  dndEnabled,
 }: {
   notificationSeconds: number;
   sources: Record<NotificationSourceId, NotificationSourceSettings>;
+  statusFilters: StatusNoticeFilters;
+  blockedApps: readonly string[];
+  dndEnabled: boolean;
 }) {
   const [notice, setNotice] = useState<SystemNotice | null>(null);
   const [system, setSystem] = useState<SystemStatus | null>(null);
@@ -70,9 +79,15 @@ export function useSystemNotice({
   // the settings, so the flash timer reads them through a per-render ref.
   const secondsRef = useRef(notificationSeconds);
   const sourceSettingsRef = useRef(sources);
+  const statusFiltersRef = useRef(statusFilters);
+  const blockedAppsRef = useRef(blockedApps);
+  const dndRef = useRef(dndEnabled);
   useLayoutEffect(() => {
     sourceSettingsRef.current = sources;
-  }, [sources]);
+    statusFiltersRef.current = statusFilters;
+    blockedAppsRef.current = blockedApps;
+    dndRef.current = dndEnabled;
+  }, [sources, statusFilters, blockedApps, dndEnabled]);
   useEffect(() => {
     secondsRef.current = notificationSeconds;
   }, [notificationSeconds]);
@@ -105,7 +120,14 @@ export function useSystemNotice({
       if (current)
         dismissal = window.setTimeout(advance, flashSeconds(current));
     }
-    function show(next: SystemNotice) {
+    function show(next: SystemNotice, preview = false) {
+      if (
+        !preview &&
+        next.kind !== "notification" &&
+        !isStatusNoticeAllowed(next, statusFiltersRef.current)
+      ) {
+        return;
+      }
       if (
         !current ||
         (next.kind === current.kind &&
@@ -149,14 +171,20 @@ export function useSystemNotice({
       const settings = isMessageSource(source)
         ? sourceSettingsRef.current[source]
         : undefined;
-      if (shouldShowNotificationFlash(source, settings?.showText ?? true)) {
-        show({
-          kind: "notification",
-          label: app,
-          value: text,
-          eventId: id,
-          source,
-        });
+      if (
+        (preview || !dndRef.current) &&
+        shouldShowNotificationFlash(source, settings?.showText ?? true)
+      ) {
+        show(
+          {
+            kind: "notification",
+            label: app,
+            value: text,
+            eventId: id,
+            source,
+          },
+          preview,
+        );
       }
       const item = { id, app, text, at: Date.now(), source };
       if (isMessageSource(source)) {
@@ -198,7 +226,7 @@ export function useSystemNotice({
     // notice diffs always run against the last state this window saw.
     function applySystem(state: SystemStatus) {
       setSystem(state);
-      systemChanges(previous, state).forEach(show);
+      systemChanges(previous, state).forEach((item) => show(item));
       previous = state;
     }
     function applyDevices(state: DeviceSnapshot) {
@@ -215,7 +243,9 @@ export function useSystemNotice({
           });
         previousBrightness = state.brightness;
       }
-      deviceChanges(previousDevices, state.bluetooth).forEach(show);
+      deviceChanges(previousDevices, state.bluetooth).forEach((item) =>
+        show(item),
+      );
       if (state.bluetooth !== null) previousDevices = state.bluetooth;
     }
     // Seeds the first snapshots and catches anything missed while the
@@ -246,7 +276,7 @@ export function useSystemNotice({
             true,
           );
         } else {
-          show(payload);
+          show(payload, true);
         }
       },
       { target: "island" },
@@ -264,6 +294,9 @@ export function useSystemNotice({
       "app-notification",
       ({ payload }) => {
         if (!active) return;
+        if (isAppNotificationBlocked(payload.app, blockedAppsRef.current)) {
+          return;
+        }
         showNotification(
           payload.app,
           payload.text,

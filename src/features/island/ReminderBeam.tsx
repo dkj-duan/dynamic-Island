@@ -1,7 +1,17 @@
-import { BorderBeam } from "antd";
-import type { ReactElement } from "react";
+import {
+  cloneElement,
+  useSyncExternalStore,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 
-const noBeams: [] = [];
+const reducedMotion = globalThis.matchMedia?.(
+  "(prefers-reduced-motion: reduce)",
+);
+function subscribe(onChange: () => void) {
+  reducedMotion?.addEventListener("change", onChange);
+  return () => reducedMotion?.removeEventListener("change", onChange);
+}
 
 /** Always keep the same wrapper so changing reminders never remounts the panel. */
 export function ReminderBeam({
@@ -11,18 +21,24 @@ export function ReminderBeam({
   enabled: boolean;
   children: ReactElement;
 }) {
-  return (
-    // antd's default beam run; only the colour follows the reminder type.
-    <BorderBeam
-      color="var(--alert-color, #e4a65d)"
-      count={2}
-      duration={3}
-      lineWidth={2}
-      outset={0}
-      size={50}
-      items={enabled ? undefined : noBeams}
-    >
-      {children}
-    </BorderBeam>
+  const reduce = useSyncExternalStore(
+    subscribe,
+    () => reducedMotion?.matches ?? true,
+    () => true,
+  );
+  // Keep the original host (including its ref and radius) as the containing
+  // block. Only the final, non-interactive overlay ever mounts or unmounts.
+  const host = children as ReactElement<{ children?: ReactNode }>;
+  return cloneElement(
+    host,
+    undefined,
+    host.props.children,
+    enabled && (
+      <span
+        className="reminder-beam"
+        aria-hidden="true"
+        data-motion={reduce ? "off" : "on"}
+      />
+    ),
   );
 }

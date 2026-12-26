@@ -9,6 +9,7 @@ export function aiProviderName(provider: string): string {
     (
       {
         "codex-local": "Codex",
+        "antigravity-local": "Antigravity",
         "kimi-local": "Kimi",
         deepseek: "DeepSeek",
         openrouter: "OpenRouter",

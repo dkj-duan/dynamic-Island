@@ -23,9 +23,7 @@ function diagnostic(event: string, error?: unknown) {
       : "unknown";
   const positions =
     e?.stack
-      ?.match(
-        /(?:(?:index|IslandWindow)-[a-zA-Z0-9_-]+\.js|IslandWindow\.tsx):\d+:\d+/g,
-      )
+      ?.match(/[a-zA-Z0-9_.-]+\.(?:js|tsx|ts):\d+:\d+/g)
       ?.slice(0, 4)
       .join(",") ?? "";
   void invoke("island_diagnostic", {
@@ -33,19 +31,72 @@ function diagnostic(event: string, error?: unknown) {
     detail: `${kind} ${positions}`,
   }).catch(() => {});
 }
+const retryDelays = [1000, 3000, 8000];
 class IslandErrorBoundary extends React.Component<
   React.PropsWithChildren,
-  { failed: boolean }
+  { failed: boolean; retries: number }
 > {
-  state = { failed: false };
+  state = { failed: false, retries: 0 };
+  private retryTimer?: number;
+  private recoveryButton = React.createRef<HTMLButtonElement>();
   static getDerivedStateFromError() {
     return { failed: true };
   }
+  componentDidMount() {
+    // Strict Mode replays mount and cleanup after an initial render failure.
+    if (this.state.failed) this.scheduleRetry();
+  }
   componentDidCatch(error: Error) {
     diagnostic("render_error", error);
+    if (isTauri()) {
+      void invoke("set_island_expanded", {
+        expanded: false,
+        passive: false,
+      }).catch(() => {});
+      // The previous region may still be at the taskbar or expanded size.
+      const rect = this.recoveryButton.current?.getBoundingClientRect();
+      if (rect) {
+        const { x, y, width, height } = rect;
+        void invoke("set_island_panel_bounds", {
+          x,
+          y,
+          width,
+          height,
+          settled: true,
+          peek: false,
+        }).catch(() => {});
+      }
+    }
+    this.scheduleRetry();
+  }
+  private scheduleRetry() {
+    window.clearTimeout(this.retryTimer);
+    const delay = retryDelays[this.state.retries];
+    if (delay !== undefined) {
+      this.retryTimer = window.setTimeout(() => {
+        this.setState(({ retries }) => ({
+          failed: false,
+          retries: retries + 1,
+        }));
+      }, delay);
+    }
+  }
+  componentWillUnmount() {
+    window.clearTimeout(this.retryTimer);
   }
   render() {
-    return this.state.failed ? null : this.props.children;
+    if (!this.state.failed) return this.props.children;
+    if (this.state.retries < retryDelays.length) return null;
+    return (
+      <button
+        ref={this.recoveryButton}
+        type="button"
+        className="island-recover"
+        onClick={() => window.location.reload()}
+      >
+        点击恢复
+      </button>
+    );
   }
 }
 if (surface === "island") {

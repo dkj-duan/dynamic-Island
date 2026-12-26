@@ -58,7 +58,12 @@ export function useIslandPeek(
       if (!active || frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        const { x, y, width, height } = element.getBoundingClientRect();
+        const {
+          offsetLeft: x,
+          offsetTop: y,
+          offsetWidth: width,
+          offsetHeight: height,
+        } = element;
         if (width)
           send.current?.({
             appearance: { mascot: activeMascot, pose: activePose },

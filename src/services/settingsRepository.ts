@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
+  APPEARANCE_VERSION,
   defaultAppearance,
   parseAppearance,
   type AppearanceSettings,
@@ -9,7 +10,7 @@ export const hasDesktopStorage = isTauri();
 
 /** Current appearance schema version; payloads to other windows must carry
  *  it, or their newer fields fall back to defaults on parse. */
-export const APPEARANCE_VERSION = 32;
+export { APPEARANCE_VERSION };
 
 export async function loadAppearance(): Promise<AppearanceSettings> {
   if (!hasDesktopStorage) return defaultAppearance;
@@ -21,11 +22,10 @@ export async function saveAppearance(
   appearance: AppearanceSettings,
 ): Promise<void> {
   if (!hasDesktopStorage) throw new Error("浏览器预览不支持保存设置");
-  const value = {
-    version: APPEARANCE_VERSION,
+  const parsed = parseAppearance({
     ...appearance,
-    showClock: appearance.idleWidgets.includes("clock"),
-  };
-  parseAppearance(value);
+    version: APPEARANCE_VERSION,
+  });
+  const value = { ...parsed, version: APPEARANCE_VERSION };
   await invoke("save_appearance", { value });
 }

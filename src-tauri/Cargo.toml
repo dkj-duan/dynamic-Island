@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-island"
-version = "0.2.72"
+version = "0.3.0"
 description = "A Windows dynamic island for timers, water, media, mail codes, AI quota and audio devices"
 authors = ["dkj"]
 license = "MIT"
@@ -25,8 +25,8 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-futures = "0.3"
-imap = "2.4"
+# Pin the parser-compatible release. IMAP 2.x pulls the obsolete nom 5 parser.
+imap = "=3.0.0-alpha.15"
 native-tls = "0.2"
 mailparse = "0.16"
 regex = "1"
@@ -49,7 +49,7 @@ wmi = "0.18"
 windows-collections = "0.3"
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_System_LibraryLoader"] }
-windows = { version = "0.62", features = ["Media_Control", "Storage_Streams", "Devices_Bluetooth", "Devices_Enumeration", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Power", "Win32_Devices_FunctionDiscovery", "Win32_Devices_Properties", "Win32_Devices_DeviceAndDriverInstallation", "Win32_UI_Shell_PropertiesSystem", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel"] }
+windows = { version = "0.62", features = ["Media_Control", "Storage_Streams", "Devices_Bluetooth", "Devices_Enumeration", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Power", "Win32_Devices_FunctionDiscovery", "Win32_Devices_Properties", "Win32_Devices_DeviceAndDriverInstallation", "Win32_UI_Shell_PropertiesSystem", "UI_Notifications", "UI_Notifications_Management", "ApplicationModel"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

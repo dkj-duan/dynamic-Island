@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { QuotaItem } from "../../domain/aiQuota";
+import { t } from "../../services/i18n";
 export type AiAccount = {
   id: string;
   provider: string;
@@ -34,12 +35,17 @@ export function useAiQuota() {
       return;
     }
     running.current = true;
-    setRefreshing(true);
     try {
       const list = await invoke<AiAccount[]>("list_ai_accounts");
       if (!active.current) return;
-      setAccounts(list);
       setError("");
+      if (!list.length) {
+        setAccounts((current) => (current.length ? [] : current));
+        setResults((current) => (Object.keys(current).length ? {} : current));
+        return;
+      }
+      setRefreshing(true);
+      setAccounts(list);
       setResults((old) =>
         Object.fromEntries(
           Object.entries(old).filter(([id]) => list.some((a) => a.id === id)),
@@ -67,16 +73,17 @@ export function useAiQuota() {
                   [account.id]: { error: String(error), updatedAt: Date.now() },
                 }));
             } finally {
-              setQuerying((old) => old.filter((id) => id !== account.id));
+              if (active.current)
+                setQuerying((old) => old.filter((id) => id !== account.id));
             }
           }),
         );
       }
     } catch {
-      if (active.current) setError("无法读取 AI 账户");
+      if (active.current) setError(t("无法读取 AI 账户"));
     } finally {
       running.current = false;
-      setRefreshing(false);
+      if (active.current) setRefreshing(false);
       if (pending.current && active.current) {
         pending.current = false;
         void reload();
@@ -84,31 +91,40 @@ export function useAiQuota() {
     }
   }, []);
   useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
     active.current = true;
-    void reload();
-    const timer = window.setInterval(() => void reload(), 120_000);
+    if (!running.current) void reload();
+    const island =
+      new URLSearchParams(window.location.search).get("window") === "island";
+    const timer = island
+      ? window.setInterval(() => void reload(), 120_000)
+      : undefined;
     const unlisteners: (() => void)[] = [];
     const track = (pending: Promise<() => void>) => {
       void pending
         .then((fn) => {
-          if (active.current) unlisteners.push(fn);
+          if (!disposed) unlisteners.push(fn);
           else fn();
         })
         .catch(() => {});
     };
-    if (isTauri()) {
-      track(listen("ai-accounts-changed", () => void reload()));
-      // Any window that refreshed a quota shares the result, so a successful
-      // refresh in settings shows up on the island immediately.
-      track(
-        listen<AiQuotaUpdate>("ai-quota-updated", (event) => {
-          if (!active.current) return;
-          const { id, quota, updatedAt } = event.payload;
-          setResults((old) => ({ ...old, [id]: { quota, updatedAt } }));
-        }),
-      );
-    }
+    track(
+      listen("ai-accounts-changed", () => {
+        if (!disposed) void reload();
+      }),
+    );
+    // Any window that refreshed a quota shares the result, so a successful
+    // refresh in settings shows up on the island immediately.
+    track(
+      listen<AiQuotaUpdate>("ai-quota-updated", (event) => {
+        if (disposed) return;
+        const { id, quota, updatedAt } = event.payload;
+        setResults((old) => ({ ...old, [id]: { quota, updatedAt } }));
+      }),
+    );
     return () => {
+      disposed = true;
       active.current = false;
       window.clearInterval(timer);
       unlisteners.forEach((fn) => fn());

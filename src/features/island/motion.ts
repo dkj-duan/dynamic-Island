@@ -10,7 +10,7 @@
  * without the injection.
  */
 
-/** Expand and page-switch morph: width, height and border-radius. */
+/** Expand and page-switch morph: composited shell scale. */
 export const PANEL_EXPAND_MS = 320;
 /** Collapse morph — deliberately quicker than expansion. */
 export const PANEL_COLLAPSE_MS = 240;
@@ -19,7 +19,7 @@ export const PAGE_IN_MS = 240;
 
 /**
  * Extra margin on top of an animation duration for JS-side completion
- * fallbacks. `transitionend` can be swallowed by a busy webview, so every
+ * fallbacks. `animationend` can be swallowed by a busy webview, so every
  * wait also carries a timeout; the buffer keeps it comfortably above the
  * animation without stalling the state machine.
  */
@@ -53,7 +53,7 @@ export const LEAVE_RECHECK_MS = 450;
 export const REMINDER_HOLD_BUFFER_MS = 600;
 
 /** Tighten the native hit region this long after the last resize frame. */
-export const BOUNDS_SETTLE_MS = 260;
+export const BOUNDS_SETTLE_MS = PANEL_EXPAND_MS + 16;
 
 /** Native hit-region updates skip sends when the rect moved less than this. */
 export const BOUNDS_EPSILON_PX = 0.5;

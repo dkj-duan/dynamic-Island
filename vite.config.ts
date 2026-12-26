@@ -7,6 +7,30 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-core",
+              test: /[/\\]node_modules[/\\](?:react|react-dom|scheduler)[/\\]/,
+              priority: 2,
+            },
+            {
+              name: "vendor-antd-core",
+              test: /[/\\]node_modules[/\\](?:@rc-component|@ant-design)[/\\]/,
+              priority: 1,
+            },
+            {
+              name: "vendor-antd",
+              test: /[/\\]node_modules[/\\]antd[/\\]/,
+            },
+          ],
+        },
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
